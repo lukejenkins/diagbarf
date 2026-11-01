@@ -20,9 +20,18 @@
 #include <string.h>
 #include <stdio.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 
 #define DIAGBARF_FRAMING_TEST 1
 #include "../diagbarf.c"
+
+/* Bound every blocking recv(): a sink that drops its datagram must FAIL the
+ * test, not hang it. On macOS a dropped sendto() hung test-stdin forever
+ *. */
+static void bound_recv(int fd) {
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0);
+}
 
 static void test_source_validation_accepts_stdin(void) {
     assert(source_is_valid("stdin"));
@@ -56,6 +65,7 @@ static void test_udp_passthrough_bytes_intact(void) {
     s.enabled = 1;
     s.fd = sv[0];
     s.destlen = 0;                 /* connected pair: dest ignored */
+    bound_recv(sv[1]);
 
     const uint8_t raw[] = { 0x10, 0xB2, 0xD9, 0x00, 0x01, 0x02, 0x7E };
     udp_send_chunk(&s, raw, sizeof raw, 1 /*restart*/);
@@ -83,6 +93,7 @@ static void test_udp_passthrough_splits_oversized_with_seq(void) {
     struct udp_sink s;
     memset(&s, 0, sizeof s);
     s.enabled = 1; s.fd = sv[0]; s.destlen = 0;
+    bound_recv(sv[1]);
 
     size_t total = DGE_MAX_PAYLOAD + 100;      /* -> 2 datagrams */
     uint8_t *big = malloc(total);

@@ -142,8 +142,8 @@ verify-i686: diagbarf-i686
 
 # --- host unit tests (system gcc, x86_64; also runs on macOS clang) ------
 HOSTCC ?= gcc
-.PHONY: test test-framing test-bridge test-fanout test-addr test-qsh test-mask test-stdin test-cmd test-filters
-test: test-framing test-bridge test-fanout test-addr test-qsh test-mask test-stdin test-cmd test-filters
+.PHONY: test test-framing test-bridge test-fanout test-addr test-qsh test-mask test-stdin test-cmd test-filters test-events test-rearm test-stall test-args
+test: test-framing test-bridge test-fanout test-addr test-qsh test-mask test-stdin test-cmd test-filters test-events test-rearm test-stall test-disarm test-args
 
 # Per-client subscriptions (--client-filters / --keep-*): the C peek runs
 # the SHARED peek vectors (tests/diag_peek_vectors.json, pinned equal to the
@@ -193,6 +193,41 @@ test-addr:
 test-qsh:
 	$(HOSTCC) -O0 -g -Wall -Wextra -I. -o /tmp/diagbarf_qsh_test tests/test_qsh_arm.c
 	/tmp/diagbarf_qsh_test
+
+# DIAG event-report arming helpers: 0x81 GET payload, reply parse
+# (GET/SET width, padding ignored), empty-mask fill. Pure functions.
+test-events:
+	$(HOSTCC) -O0 -g -Wall -Wextra -I. -o /tmp/diagbarf_events_test tests/test_event_arm.c
+	/tmp/diagbarf_events_test
+
+# LOG-liveness re-arm helpers: HDLC frame-start detection of 0x10 /
+# 0x98 (F3-only must read dead), cross-read flag carry, rate limit. Pure.
+test-rearm:
+	$(HOSTCC) -O0 -g -Wall -Wextra -I. -o /tmp/diagbarf_rearm_test tests/test_rearm_idle.c
+	/tmp/diagbarf_rearm_test
+
+# A single-destination flag given twice is refused, not silently replaced
+#. Runs the real host-built binary: the check lives in main()'s parser.
+test-args:
+	$(HOSTCC) -O0 -g -Wall -Wextra -I. -o /tmp/diagbarf_args_test diagbarf.c $(LDLIBS)
+	@for f in --udp-unicast --tcp-dial; do \
+	  out=$$(/tmp/diagbarf_args_test $$f 127.0.0.1:9 $$f 127.0.0.1:10 2>&1); rc=$$?; \
+	  if [ $$rc -ne 2 ] || ! printf '%s' "$$out" | grep -q -- "$$f given twice"; then \
+	    echo "test-args: FAIL for $$f (rc=$$rc): $$out"; exit 1; fi; \
+	done; echo "test-args: OK"
+
+# Stop-time disarm: the four disarm frames pinned to the diagmunge
+# reference bytes, on-the-wire send + one re-send over a socketpair, and the
+# post-settle residue count. Needs -pthread (a peer thread feeds residue).
+test-disarm:
+	$(HOSTCC) -O0 -g -Wall -Wextra -pthread -I. -o /tmp/diagbarf_disarm_test tests/test_disarm_on_exit.c
+	/tmp/diagbarf_disarm_test
+
+# Pump-stall fixes: udp_send_chunk never blocks on a full send buffer
+# (drops + counts instead), and the SIGALRM handler's stdio-free stall line.
+test-stall:
+	$(HOSTCC) -O0 -g -Wall -Wextra -I. -o /tmp/diagbarf_stall_test tests/test_stall_watchdog.c
+	/tmp/diagbarf_stall_test
 
 # Regression test for the diag-dev bridge SIGTERM-teardown wedge.
 # Needs -pthread (drives diagdev_bridge on a real thread).

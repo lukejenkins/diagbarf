@@ -411,6 +411,76 @@ Heads-up: F3 is **chatty** — on an SDX6x a couple of minutes of all-F3 capture
 dominated by the `0x99` stream and can run to tens of megabytes. Arm it when you
 need it.
 
+## DIAG event reports (`0x60`) — `--events`
+
+`--events` (`DIAG_EVENTS=1`) arms the `0x60 DIAG_EVENT_REPORT_F` stream on top of
+LOG/F3/QSH. Without it the firehose carries **no `0x60` at all**, because
+diagbarf is the only process arming the mask and the passive collectors can't
+arm anything. The arm is a port of diaggulp `--events-enable`:
+
+1. `0x60 01` on-switch;
+2. `0x81` mask readback (the 4-byte form, which is the only one an SDX62 answers);
+3. if the readback is **empty** (on MDM9625, `0x60` is acked but the mask is left
+   empty), a `0x82` fill of every id, then a second readback.
+
+Non-fatal throughout. ⚠️ On SDX55 in MEMORY_DEVICE mode (R500L5) the readback
+reads `0/3316` even after the fill **while event reports do flow** (measured: 72
+events / 10 s across 9+ ids). The log line is the readback's word, not proof
+either way. Verify by histogramming the stream for `0x60`.
+
+`--mask gnss` / `--mask none` refuse `--events`, the same way they refuse F3/QSH.
+
+## Stop-time disarm — on by default, `--leave-armed` to skip
+
+Every plane diagbarf arms is modem-side sticky. On an M3100 (SDX65) a stopped
+daemon left if03 streaming ~2 MB/s to nobody until it was hand-quiesced. So on
+SIGTERM/SIGINT, while the source is still open, diagbarf now sends what it armed
+back to zero: LOG_CONFIG op 0, F3 `SET_ALL_RT_MASKS` 0 (with `--ext-msg-f3`),
+the empty QSH `0x9001` maskset (with `--qsh-trace`) and `0x60 00` (with
+`--events`). Each unanswered command is sent once more. It then lets the port
+drain for 2 s and logs the bytes in the next 2 s:
+
+    diagbarf: disarm: 0 B in 2000 ms after a 2000 ms settle -- quiet
+
+An ACK is not a disarm, so the byte count is the verdict. A source death does not
+disarm: diagbarf respawns the source and re-arms. `--mask none` and
+`--source stdin` arm nothing, so they disarm nothing. `--leave-armed`
+(`DIAG_LEAVE_ARMED=1`) keeps the old behaviour for a mask owner that hands off to
+another reader.
+
+⚠️ For this to run, stop **diagbarf alone** and give it ~10 s. It reaps
+`diag_socket_log` itself after the disarm; killing both at once cuts the
+transport the disarm travels on. The M3100 unit's `ExecStop=` does this.
+
+## LOG-liveness re-arm — `--rearm-idle SECS`
+
+The startup line `mask: subscribed to N log codes` describes the arm **at
+startup**, not the current state. On an R500L5 (SDX55) after hours of
+uptime, with no SSR in dmesg and no cmd-listen client since boot, the firehose
+went to 100% **apps-side** F3. That is `ss_id 65`: `ipacmdiag_main.c`, QCMAP,
+dsi_netctrl. Every MPSS plane (LOG `0x10`, modem F3, QSH `0x9D`) was dark, and
+the daemon looked healthy.
+
+`--rearm-idle SECS` (`DIAG_REARM_IDLE=60`) has the daemon watch its own stream.
+If no LOG frame has arrived for SECS, it re-runs the whole arm (LOG/F3/QSH/events)
+and logs `rearm: … (re-arm #<n>)`. A LOG frame is opcode `0x10`, or a `0x98`
+wrapper whose **inner** opcode (byte 8) is `0x10`. Constraints:
+
+- at most once per SECS;
+- never while a cmd-listen client is connected (the handshake could eat its reply);
+- requires `--mask max`.
+
+⚠️ **"Any `0x98`" is not a LOG signal.** With the LOG mask disabled live,
+wrapped F3 (`98 01 00 00 01 00 00 00 79 …`) kept flowing at about 80 frames/s.
+Live test: `LOG_CONFIG` disable sent through a temporary `--cmd-allow 0x73`, then
+`0x10` stayed at 0 for 30 s, then the first re-arm fired, and `0x10` came back at
+about 1k/s. The handshake consumes about 4 s of stream (sent with a DGE1 RESTART).
+
+**Consumer-side gate (any node, any version):** before trusting a capture, check
+the opcode histogram for `0x10` (or `0x98` with inner `0x10`), and check the
+`0x79` `ss_id` mix. All `ss_id 65` means the modem is silent, not just the LOG
+mask. `systemctl restart -diagbarf` re-arms by hand.
+
 ## Wire formats
 
 diagbarf's output is deliberately simple so anything can consume it.

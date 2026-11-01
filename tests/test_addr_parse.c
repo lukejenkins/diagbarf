@@ -20,6 +20,13 @@
 #define DIAGBARF_FRAMING_TEST 1
 #include "../diagbarf.c"
 
+/* The loopback's name differs by OS: Linux "lo", macOS/BSD "lo0". */
+static const char *loopback_name(void) {
+    if (if_nametoindex("lo") != 0) return "lo";
+    assert(if_nametoindex("lo0") != 0);     /* sanity: the test host has a loopback */
+    return "lo0";
+}
+
 static void test_bare_port_is_ipv4_wildcard(void) {
     struct sockaddr_storage ss;
     socklen_t slen = 0;
@@ -74,13 +81,16 @@ static void test_ipv6_bracketed_no_zone(void) {
 }
 
 static void test_ipv6_link_local_with_zone(void) {
-    /* The RIS-9260 case: fe80::.../eth1. Use "lo" as a zone that always exists
-     * on the test host so the if_nametoindex() path is exercised for real. */
-    unsigned lo = if_nametoindex("lo");
-    assert(lo != 0);                        /* sanity: the test host has "lo" */
+    /* The RIS-9260 case: fe80::.../eth1. Use the loopback as a zone that always
+     * exists on the test host so the if_nametoindex() path is exercised for
+     * real. */
+    const char *lo_name = loopback_name();
+    unsigned lo = if_nametoindex(lo_name);
+    char in[64];
+    snprintf(in, sizeof in, "[fe80::1%%%s]:12400", lo_name);
     struct sockaddr_storage ss;
     socklen_t slen = 0;
-    assert(parse_hostport("[fe80::1%lo]:12400", &ss, &slen, AF_INET) == 0);
+    assert(parse_hostport(in, &ss, &slen, AF_INET) == 0);
     assert(ss.ss_family == AF_INET6);
     const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)&ss;
     struct in6_addr want;
@@ -127,10 +137,12 @@ static void test_sa_ntop_roundtrips(void) {
     assert(strcmp(out, "[::1]:80") == 0);
 
     /* v6 with a zone prints the bracketed [addr%zone]:port form. */
-    assert(parse_hostport("[fe80::1%lo]:12400", &ss, &slen, AF_INET) == 0);
+    char zoned[64];
+    snprintf(zoned, sizeof zoned, "[fe80::1%%%s]:12400", loopback_name());
+    assert(parse_hostport(zoned, &ss, &slen, AF_INET) == 0);
     sa_ntop(&ss, out, sizeof out);
     /* zone renders as the interface NAME, not its index. */
-    assert(strcmp(out, "[fe80::1%lo]:12400") == 0);
+    assert(strcmp(out, zoned) == 0);
     printf("ok sa_ntop_roundtrips\n");
 }
 

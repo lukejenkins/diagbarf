@@ -156,6 +156,9 @@
 #define DIAG_EXT_MSG_CONFIG_F    0x7D
 #define DIAG_SUBSYS_CMD_F        0x4B
 #define DIAG_BAD_CMD_F           0x13
+#define DIAG_EVENT_REPORT_F      0x60   /* event on/off switch AND async report opcode */
+#define DIAG_EVENT_MASK_GET_F    0x81
+#define DIAG_EVENT_MASK_SET_F    0x82
 #define LOG_CFG_RETRIEVE_RANGES  1
 #define LOG_CFG_SET_MASK         3
 #define LOG_CFG_SUCCESS          0
@@ -264,6 +267,10 @@ struct config {
     int internal_port;
     int retry;
     int ext_msg_f3;
+    int events;                            /* --events: arm 0x60 event reports */
+    int leave_armed;                       /* --leave-armed: skip the stop-time disarm */
+    int rearm_idle_s;                      /* --rearm-idle: LOG-liveness re-arm, 0=off */
+    int stall_watchdog_s;                  /* --stall-watchdog: pump-progress deadline, 0=off */
     uint16_t f3_mute_first[MAX_F3_MUTE];   /* --ext-msg-f3-mute ranges */
     uint16_t f3_mute_last[MAX_F3_MUTE];
     int nf3_mute;
@@ -304,6 +311,62 @@ static void logmsg(const char *fmt, ...)
     fprintf(stderr, "diagbarf: %s\n", buf);
     fflush(stderr);
 }
+
+/* ---- pump stall watchdog ----
+ * The fan-out pump is one thread. If one iteration never finishes (blocked in
+ * a syscall, or spinning) the daemon reads `active` to systemd while every sink
+ * is silent, so Restart= never fires. With --stall-watchdog SECS the pump
+ * re-arms alarm(SECS) on every iteration (it iterates at least once a second,
+ * the poll timeout); SIGALRM means no iteration completed for SECS, and the
+ * handler exits so the supervisor restarts us. Handler is async-signal-safe:
+ * write(2) to stderr and to a pre-opened --stall-log fd, then _exit. */
+#define DIAGBARF_EXIT_STALL 4
+/* unused-attr: the FRAMING_TEST builds compile these without main(). */
+static int g_stall_s __attribute__((unused)) = 0;
+static int g_stall_log_fd __attribute__((unused)) = -1;
+
+/* "diagbarf: stall-watchdog: ... (SECS s) epoch=N\n" without stdio. Pure,
+ * so the host test pins it. Returns the length written (always < cap). */
+__attribute__((unused))
+static size_t stall_line(char *out, size_t cap, long epoch, int secs)
+{
+    static const char a[] = "diagbarf: stall-watchdog: pump made no progress for ";
+    static const char b[] = " s — exiting for supervisor restart epoch=";
+    char num[2][24];
+    long v[2] = { secs, epoch };
+    size_t nl[2];
+    for (int k = 0; k < 2; k++) {
+        char tmp[24];
+        size_t n = 0;
+        unsigned long u = v[k] < 0 ? 0 : (unsigned long)v[k];
+        do { tmp[n++] = (char)('0' + u % 10); u /= 10; } while (u && n < sizeof tmp);
+        for (size_t i = 0; i < n; i++) num[k][i] = tmp[n - 1 - i];
+        nl[k] = n;
+    }
+    const char *parts[5] = { a, num[0], b, num[1], "\n" };
+    size_t lens[5] = { sizeof a - 1, nl[0], sizeof b - 1, nl[1], 1 };
+    size_t off = 0;
+    for (int k = 0; k < 5; k++)
+        for (size_t i = 0; i < lens[k] && off + 1 < cap; i++)
+            out[off++] = parts[k][i];
+    if (cap) out[off] = 0;
+    return off;
+}
+
+#if !defined(DIAGBARF_FRAMING_TEST) && !defined(DIAGBARF_BRIDGE_TEST)
+static void on_stall(int s)
+{
+    (void)s;
+    char line[160];
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    size_t n = stall_line(line, sizeof line, (long)ts.tv_sec, g_stall_s);
+    (void)!write(2, line, n);
+    if (g_stall_log_fd >= 0)
+        (void)!write(g_stall_log_fd, line, n);
+    _exit(DIAGBARF_EXIT_STALL);
+}
+#endif   /* on_stall is installed by main() only */
 
 /* ----------------------------------------------------------------------- */
 /* host:port / addr parsing (numeric only — no getaddrinfo/NSS for static) */
@@ -2296,6 +2359,287 @@ static int fill_code_mask(uint32_t lt, uint32_t bitsize, const uint16_t *codes,
     return n;
 }
 
+/* --- DIAG event-report arming ------------------------------------
+ * Port of diaggulp._enable_events + the empty-mask fill of _arm_event_mask
+ * (diagmunge.diag_cmd builders). `0x60 01` is the on-switch; on most parts it
+ * also rewrites the event mask to all-ones, but on MDM9625 it is acked and
+ * leaves the mask EMPTY, so the mask is read back (0x81) and, if empty,
+ * filled (0x82) and read again. A capture then states what was armed.
+ *
+ * Body layout of a 0x81 reply / 0x82 request, after the opcode byte:
+ *   u8 status, u16 pad, u16le num_bits, mask[] (GET width ceil(n/8) or
+ *   SET width n/8+1). */
+#define EVENT_MASK_HDR 5
+#define EVENT_MASK_MAX_BITS 32768u
+
+/* 0x81 request payload (after the opcode): 3 zero bytes. The SDX62 EM9291
+ * answers ONLY this 4-byte form and silently drops shorter ones. */
+static size_t event_mask_get_payload(uint8_t *out, size_t cap)
+{
+    if (cap < 3) return 0;
+    memset(out, 0, 3);
+    return 3;
+}
+
+/* Parse a 0x81 reply body. Returns 0 and fills *num_bits / *nset (armed ids
+ * among 0..num_bits-1; padding bits ignored), or -1 for a body that does not
+ * fit — never guessed into a mask. */
+static int parse_event_mask_body(const uint8_t *body, int blen,
+                                 uint16_t *num_bits, int *nset)
+{
+    if (blen < EVENT_MASK_HDR) return -1;
+    uint16_t n = (uint16_t)(body[3] | (body[4] << 8));
+    if (n == 0) return -1;
+    int mbytes = blen - EVENT_MASK_HDR;
+    int want = (n + 7) / 8;
+    if (mbytes != want && mbytes != n / 8 + 1) return -1;
+    int c = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (body[EVENT_MASK_HDR + i / 8] & (1u << (i % 8))) c++;
+    *num_bits = n;
+    *nset = c;
+    return 0;
+}
+
+/* 0x82 payload (after the opcode) arming every id 0..num_bits-1: u8 0, u16 0,
+ * u16le num_bits, mask zero-padded to the SET width num_bits/8+1. Width comes
+ * from a GET of the same modem, never guessed. Returns length, 0 if no fit. */
+static size_t build_event_mask_fill_all(uint16_t num_bits, uint8_t *out, size_t cap)
+{
+    size_t width = (size_t)num_bits / 8 + 1;
+    if (num_bits == 0 || EVENT_MASK_HDR + width > cap) return 0;
+    memset(out, 0, EVENT_MASK_HDR + width);
+    out[3] = (uint8_t)(num_bits & 0xFF);
+    out[4] = (uint8_t)(num_bits >> 8);
+    for (uint32_t i = 0; i < num_bits; i++)
+        out[EVENT_MASK_HDR + i / 8] |= (uint8_t)(1u << (i % 8));
+    return EVENT_MASK_HDR + width;
+}
+
+/* Read the mask back; returns armed-id count, -1 unanswered/unparseable. */
+static int event_mask_readback(int src, struct rxbuf *rx, uint16_t *num_bits)
+{
+    uint8_t req[3], resp[EVENT_MASK_HDR + EVENT_MASK_MAX_BITS / 8 + 1];
+    size_t rn = event_mask_get_payload(req, sizeof req);
+    int r = send_recv(src, rx, DIAG_EVENT_MASK_GET_F, req, rn, 5000,
+                      resp, sizeof resp);
+    int nset = 0;
+    if (r < 0 || parse_event_mask_body(resp, r, num_bits, &nset) < 0)
+        return -1;
+    return nset;
+}
+
+/* Non-fatal by policy, like F3/QSH: events are additive on top of LOG/F3/QSH,
+ * so a part that refuses them must never cost the rest of the stream. */
+static void arm_events(int src, struct rxbuf *rx)
+{
+    uint8_t on[1] = { 0x01 }, resp[512];
+    /* The reply echoes 0x60; an async 0x60 report arriving first matches too,
+     * which is fine — either way reporting is on. The readback is the proof. */
+    if (send_recv(src, rx, DIAG_EVENT_REPORT_F, on, sizeof on, 5000,
+                  resp, sizeof resp) < 0) {
+        logmsg("events: 0x60 on-switch unanswered/refused (non-fatal)");
+        return;
+    }
+    uint16_t nb = 0;
+    int nset = event_mask_readback(src, rx, &nb);
+    if (nset < 0) {
+        logmsg("events: 0x60 on; mask readback (0x81) unanswered — armed set "
+               "UNRECORDED (non-fatal)");
+        return;
+    }
+    if (nset == 0) {
+        uint8_t set[EVENT_MASK_HDR + EVENT_MASK_MAX_BITS / 8 + 1];
+        size_t sn = build_event_mask_fill_all(nb, set, sizeof set);
+        if (sn) {
+            send_recv(src, rx, DIAG_EVENT_MASK_SET_F, set, sn, 5000,
+                      resp, sizeof resp);
+            /* Verify by a second GET, never by the 0x82 reply: a refused SET
+             * still replies. */
+            nset = event_mask_readback(src, rx, &nb);
+        }
+        /* ⚠️ On SDX55 in MEMORY_DEVICE mode the readback stays 0 after the fill
+         * while 0x60 reports DO flow (measured) — so this count is the
+         * readback's word, not proof either way. The stream is the proof. */
+        logmsg("events: 0x60 on; readback EMPTY -> filled; readback now "
+               "%d/%u (may not reflect an MD-mode mask; check the stream for 0x60)",
+               nset, (unsigned)nb);
+        return;
+    }
+    logmsg("events: 0x60 on; mask %d/%u ids armed", nset, (unsigned)nb);
+}
+
+/* --- Disarm on exit ------------------------------------------------
+ * Every plane arm_mask()/arm_events() arms is modem-side sticky: it outlives
+ * the DIAG session. Measured on an M3100 (SDX65, socket-log): after the daemon
+ * was stopped, diag-router fell back to USB and if03 streamed ~2 MB/s to
+ * nobody (0x10, F3 0x99/0x79, QSH 0x9D) until it was quiesced by hand. So a
+ * stopping daemon clears what it armed while the source is still open:
+ *   LOG_CONFIG op 0 (DISABLE)       0x73 00 00 00 00 00 00 00
+ *   F3 SET_ALL_RT_MASKS level 0     0x7D 05 00 00 00 00 00 00   (if --ext-msg-f3)
+ *   QSH 0x9001 empty maskset        0x4B 44 01 90 03.. 01.. 01.. 00..  (if --qsh-trace)
+ *   event reporting off             0x60 00                     (if --events)
+ * The QSH form is the full count=0 maskset (diagmunge build_qsh_trace_maskset_set
+ * with no pairs): an EM160R-GL ACKed a shorter replay and kept streaming
+ *. An ACK is not a disarm, so the caller reads the stream afterwards.
+ * Pure (no I/O) so the host test pins the bytes. */
+#define DISARM_MAX_CMDS 4
+#define DISARM_MAX_PAYLOAD 20
+struct disarm_cmd {
+    const char *name;
+    uint8_t opcode;
+    uint8_t payload[DISARM_MAX_PAYLOAD];   /* everything after the opcode */
+    size_t len;
+};
+
+static int disarm_plan(int ext_msg_f3, int qsh_trace, int events,
+                       struct disarm_cmd *out, int cap)
+{
+    int n = 0;
+    if (cap < DISARM_MAX_CMDS)
+        return -1;
+    memset(out, 0, sizeof *out * (size_t)cap);
+
+    out[n].name = "log_disable";              /* 3 pad + u32 op 0 */
+    out[n].opcode = DIAG_LOG_CONFIG_F;
+    out[n].len = 7;
+    n++;
+
+    if (ext_msg_f3) {                         /* sub 5 + 2 pad + u32 level 0 */
+        out[n].name = "f3_level_zero";
+        out[n].opcode = DIAG_EXT_MSG_CONFIG_F;
+        out[n].payload[0] = EXT_MSG_SET_ALL_RT_MASKS;
+        out[n].len = 7;
+        n++;
+    }
+    if (qsh_trace) {                          /* subsys, cmd, then 4 u32 words */
+        uint8_t *q = out[n].payload;
+        uint32_t words[4] = { QSH_TRACE_SET_MIN_ARGS, 1u, 1u, 0u };
+        out[n].name = "qsh_maskset_empty";
+        out[n].opcode = DIAG_SUBSYS_CMD_F;
+        q[0] = QSH_TRACE_SUBSYS_ID;
+        q[1] = (uint8_t)(QSH_TRACE_MASKSET_SET & 0xFF);
+        q[2] = (uint8_t)((QSH_TRACE_MASKSET_SET >> 8) & 0xFF);
+        memcpy(q + 3, words, sizeof words);
+        out[n].len = 3 + sizeof words;
+        n++;
+    }
+    if (events) {
+        out[n].name = "events_off";
+        out[n].opcode = DIAG_EVENT_REPORT_F;
+        out[n].len = 1;                       /* payload[0] == 0x00 */
+        n++;
+    }
+    return n;
+}
+
+/* Send the plan (a command whose reply is lost in the flood is sent once
+ * more), then let the port drain for settle_ms and count what still arrives in
+ * window_ms. Returns that count, or -1 if the source closed while measuring.
+ * Never fatal: this runs on the way out. */
+static long disarm_on_exit(int src, struct rxbuf *rx, int ext_msg_f3,
+                           int qsh_trace, int events, int timeout_ms,
+                           int settle_ms, int window_ms)
+{
+    struct disarm_cmd plan[DISARM_MAX_CMDS];
+    uint8_t resp[512];
+    int n = disarm_plan(ext_msg_f3, qsh_trace, events, plan, DISARM_MAX_CMDS);
+    for (int i = 0; i < n; i++) {
+        int r = -1;
+        for (int attempt = 0; attempt < 2 && r < 0; attempt++)
+            r = send_recv(src, rx, plan[i].opcode, plan[i].payload, plan[i].len,
+                          timeout_ms, resp, sizeof resp);
+        logmsg("disarm: %s %s", plan[i].name, r < 0 ? "unanswered" : "answered");
+    }
+    rx->len = 0;
+
+    long counted = 0;
+    long settle_end = now_ms() + settle_ms;
+    long end = settle_end + window_ms;
+    uint8_t buf[READ_CHUNK];
+    for (;;) {
+        long now = now_ms();
+        if (now >= end)
+            break;
+        struct pollfd pfd = { .fd = src, .events = POLLIN };
+        int pr = poll(&pfd, 1, (int)(end - now < 200 ? end - now : 200));
+        if (pr < 0) {
+            if (errno == EINTR) continue;    /* a repeated stop signal: keep going */
+            return -1;
+        }
+        if (pr == 0)
+            continue;
+        ssize_t got = read(src, buf, sizeof buf);
+        if (got <= 0)
+            return -1;
+        if (now_ms() >= settle_end)
+            counted += got;
+    }
+    logmsg("disarm: %ld B in %d ms after a %d ms settle%s", counted, window_ms,
+           settle_ms, counted ? " -- port STILL STREAMING (an ACK is not a disarm)"
+                              : " -- quiet");
+    return counted;
+}
+
+/* --- LOG-liveness re-arm ------------------------------------------
+ * Measured on an R500L5 (SDX55): after hours of uptime, with no SSR in
+ * dmesg and no cmd-listen client since boot, the firehose went to 100% apps-side
+ * F3 (ss_id 65: ipacmdiag/QCMAP) — every MPSS plane (LOG 0x10, modem F3, QSH
+ * 0x9D) dark. The startup log still read "subscribed to 12036 log codes". A
+ * re-arm restored 4.36 MB/s. So a daemon that armed --mask max watches for
+ * MPSS LOG frames and re-arms when they stop.
+ *
+ * Signal: a frame whose opcode is 0x10 (LOG), or a 0x98 multi-radio wrapper
+ * whose INNER opcode (unescaped byte 8: 98 01 00 00 01 00 00 00 <op>) is 0x10 —
+ * on SDX72-class parts every LOG is wrapped. A bare "any 0x98" is NOT enough:
+ * measured live on an R500L5 with the LOG mask disabled, wrapped F3 (inner 0x79)
+ * kept flowing at ~80 frames/s, so it would have read a dead LOG plane as alive.
+ * HDLC's only delimiter is 0x7E, so the state machine collects the first 9
+ * unescaped bytes of each frame, carrying state across reads. */
+#define LOGLIVE_HDR 9
+struct loglive {
+    uint8_t hdr[LOGLIVE_HDR];
+    int n;          /* unescaped header bytes collected; -1 = rest of frame skipped */
+};
+
+/* Start state: the stream begins on a frame boundary. */
+static void loglive_reset(struct loglive *s) { s->n = 0; }
+
+static int loglive_judge(const struct loglive *s)
+{
+    if (s->n >= 1 && s->hdr[0] == 0x10) return 1;
+    if (s->n >= LOGLIVE_HDR && s->hdr[0] == 0x98 && s->hdr[8] == 0x10) return 1;
+    return 0;
+}
+
+static int chunk_has_log_start(struct loglive *s, const uint8_t *p, size_t n)
+{
+    int hit = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = p[i];
+        if (c == 0x7E) { loglive_reset(s); continue; }
+        if (s->n < 0) continue;                    /* frame already judged */
+        /* An escape pair (7D xx) is ONE logical byte: skip the 7D so positions
+         * stay right. Its value is never judged — only bytes 0 and 8 are, and
+         * the opcodes 0x10 / 0x98 are never escaped — so no XOR is needed. */
+        if (c == 0x7D) continue;
+        s->hdr[s->n++] = c;
+        if (s->n == 1 && c != 0x10 && c != 0x98) { s->n = -1; continue; }
+        if (s->n == 1 && c == 0x10) { hit = 1; s->n = -1; continue; }
+        if (s->n == LOGLIVE_HDR) { hit |= loglive_judge(s); s->n = -1; }
+    }
+    return hit;
+}
+
+/* Re-arm when LOG has been absent for idle_ms AND the last arm is at least
+ * idle_ms old (rate limit: a modem that genuinely cannot emit LOG gets one
+ * re-arm per window, never a tight loop). idle_ms <= 0 disables. */
+static int rearm_due(long now, long last_log_ms, long last_arm_ms, long idle_ms)
+{
+    return idle_ms > 0 && now - last_log_ms >= idle_ms
+                       && now - last_arm_ms >= idle_ms;
+}
+
 static int arm_mask(int src, struct rxbuf *rx, int ext_msg_f3, int qsh_trace,
                     const int *priority, int npriority, int only,
                     const uint16_t *mute_first, const uint16_t *mute_last,
@@ -2481,6 +2825,7 @@ struct udp_sink {
     struct sockaddr_storage dest;
     socklen_t destlen;
     uint32_t seq;
+    unsigned long drops;          /* datagrams dropped on a full send buffer */
 };
 
 struct tcp_out {                  /* tcp-dial back-compat sink */
@@ -2519,9 +2864,23 @@ static void udp_send_chunk(struct udp_sink *s, const uint8_t *data, size_t len,
         uint16_t l16 = (uint16_t)take;
         memcpy(dgram + 10, &l16, 2);
         memcpy(dgram + DGE_HDR_LEN, data + off, take);
-        ssize_t w = sendto(s->fd, dgram, DGE_HDR_LEN + take, 0,
-                           (struct sockaddr *)&s->dest, s->destlen);
-        (void)w;     /* UDP best-effort: ignore transient send errors */
+        /* destlen == 0 means a connected socket (the host tests' socketpair):
+         * pass NULL, since macOS rejects a non-NULL addr with len 0 (EINVAL)
+         * where Linux ignores it. */
+        /* MSG_DONTWAIT: best-effort means NEVER block. On a blocking
+         * socket a full send buffer (an egress queue that is not draining)
+         * parks the single-threaded pump in sendto(), the loopback from
+         * diag_socket_log fills behind it, and every sink goes silent while
+         * the service still reads `active`. Drop and count instead. */
+        ssize_t w = sendto(s->fd, dgram, DGE_HDR_LEN + take, MSG_DONTWAIT,
+                           s->destlen ? (struct sockaddr *)&s->dest : NULL,
+                           s->destlen);
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) {
+            s->drops++;
+            if (s->drops == 1 || s->drops % 10000 == 0)
+                logmsg("udp sink: send buffer full — dropped %lu datagram(s) so far",
+                       s->drops);
+        }   /* other errors: UDP best-effort, ignore */
         off += take;
         first = 0;
     }
@@ -3229,6 +3588,22 @@ static void usage(const char *argv0)
 "                             (presets_gnss.h), F3/events/QSH left disarmed.\n"
 "                             none = arm nothing; another owner set the mask.\n"
 "  --ext-msg-f3               Also enable the F3 ext-msg debug stream.\n"
+"  --events                   Also enable DIAG event reports (0x60): on-switch,\n"
+"                             0x81 readback, fill if left empty.\n"
+"  --leave-armed              On SIGTERM/SIGINT, do NOT clear what this daemon\n"
+"                             armed. By default a stop sends LOG disable, F3\n"
+"                             level 0, the empty QSH maskset and events off, then\n"
+"                             reports what the port still sends.\n"
+"  --rearm-idle SECS          Re-arm (LOG/F3/QSH/events) when no LOG 0x10/0x98\n"
+"                             frame was seen for SECS (5..86400); at most once per\n"
+"                             SECS; never while a cmd-listen client is connected\n"
+". Needs --mask max and an arming source.\n"
+"  --stall-watchdog SECS      Exit 4 if the fan-out pump completes no iteration\n"
+"                             for SECS (5..3600), so systemd Restart= recovers a\n"
+"                             wedged-but-\"active\" daemon. Off by default.\n"
+"  --stall-log PATH           With --stall-watchdog: also append the stall line\n"
+"                             (with epoch) to PATH, which survives a volatile\n"
+"                             journal.\n"
 "  --ext-msg-f3-mute SS[-SS][,...]\n"
 "                             With --ext-msg-f3: force these F3 ss_ids back to\n"
 "                             level 0 after arming (e.g. 47 = MDM9150 GNSS\n"
@@ -3435,6 +3810,11 @@ int main(int argc, char **argv)
                 snprintf(cfg.bcast_iface, IFNAMSIZ, "%s", head);
             }
         } else if (!strcmp(a, "--udp-unicast") && i + 1 < argc) {
+            if (cfg.udp_unicast_enabled) {
+                logmsg("--udp-unicast given twice: diagbarf sends to one unicast "
+                       "host (use --udp-broadcast to reach several)");
+                return 2;
+            }
             cfg.udp_unicast_enabled = 1;
             keep_dest = &keep_unicast;
             if (parse_hostport(argv[++i], &cfg.udp_unicast_addr,
@@ -3442,6 +3822,10 @@ int main(int argc, char **argv)
                 logmsg("bad --udp-unicast %s", argv[i]); return 2;
             }
         } else if (!strcmp(a, "--tcp-dial") && i + 1 < argc) {
+            if (cfg.tcp_dial_enabled) {
+                logmsg("--tcp-dial given twice: diagbarf dials one collector");
+                return 2;
+            }
             cfg.tcp_dial_enabled = 1;
             keep_dest = &keep_dial;
             if (parse_hostport(argv[++i], &cfg.tcp_dial_addr,
@@ -3474,6 +3858,31 @@ int main(int argc, char **argv)
             }
         } else if (!strcmp(a, "--ext-msg-f3")) {
             cfg.ext_msg_f3 = 1;
+        } else if (!strcmp(a, "--events")) {
+            cfg.events = 1;
+        } else if (!strcmp(a, "--leave-armed")) {
+            cfg.leave_armed = 1;
+        } else if (!strcmp(a, "--rearm-idle") && i + 1 < argc) {
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!end || *end || v < 5 || v > 86400) {
+                logmsg("bad --rearm-idle '%s' (seconds, 5..86400)", argv[i]);
+                return 2;
+            }
+            cfg.rearm_idle_s = (int)v;
+        } else if (!strcmp(a, "--stall-watchdog") && i + 1 < argc) {
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!end || *end || v < 5 || v > 3600) {
+                logmsg("bad --stall-watchdog '%s' (seconds, 5..3600)", argv[i]);
+                return 2;
+            }
+            cfg.stall_watchdog_s = (int)v;
+        } else if (!strcmp(a, "--stall-log") && i + 1 < argc) {
+            const char *path = argv[++i];
+            g_stall_log_fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+            if (g_stall_log_fd < 0)
+                logmsg("warning: --stall-log %s: %s (stderr only)", path, strerror(errno));
         } else if (!strcmp(a, "--ext-msg-f3-mute") && i + 1 < argc) {
             int n = parse_ssid_ranges(argv[++i], cfg.f3_mute_first,
                                       cfg.f3_mute_last, MAX_F3_MUTE);
@@ -3549,6 +3958,20 @@ int main(int argc, char **argv)
         logmsg("--only needs --log-types");
         usage(argv[0]); return 2;
     }
+    if (cfg.stall_watchdog_s) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = on_stall;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGALRM, &sa, NULL);
+        g_stall_s = cfg.stall_watchdog_s;
+        logmsg("stall-watchdog: exit %d after %d s without a pump iteration",
+               DIAGBARF_EXIT_STALL, g_stall_s);
+    }
+    if (cfg.rearm_idle_s && cfg.mask_mode != MASK_MAX) {
+        logmsg("--rearm-idle needs --mask max (it re-arms what this daemon armed)");
+        usage(argv[0]); return 2;
+    }
     if (cfg.nf3_mute > 0 && !cfg.ext_msg_f3) {
         logmsg("--ext-msg-f3-mute needs --ext-msg-f3");
         usage(argv[0]); return 2;
@@ -3557,9 +3980,9 @@ int main(int argc, char **argv)
      * F3/events/QSH disarmed by design, none arms nothing. A flag that arms
      * more would silently contradict that, so refuse it. */
     if (cfg.mask_mode != MASK_MAX &&
-        (cfg.ext_msg_f3 || cfg.qsh_trace || cfg.nlog_types)) {
-        logmsg("--mask %s cannot be combined with --ext-msg-f3, --qsh-trace "
-               "or --log-types", cfg.mask_mode == MASK_GNSS ? "gnss" : "none");
+        (cfg.ext_msg_f3 || cfg.qsh_trace || cfg.nlog_types || cfg.events)) {
+        logmsg("--mask %s cannot be combined with --ext-msg-f3, --qsh-trace, "
+               "--events or --log-types", cfg.mask_mode == MASK_GNSS ? "gnss" : "none");
         usage(argv[0]); return 2;
     }
 
@@ -3854,6 +4277,8 @@ int main(int argc, char **argv)
                          gnss ? DIAGBARF_PRESET_GNSS : NULL,
                          gnss ? DIAGBARF_PRESET_GNSS_N : 0) < 0)
                 logmsg("warning: mask handshake failed — fanning out whatever flows");
+            if (cfg.events)
+                arm_events(src, &rx);
         } else {
             logmsg("source=stdin: passthrough — not arming (pre-armed upstream)");
         }
@@ -3877,7 +4302,42 @@ int main(int argc, char **argv)
         uint8_t chunk[READ_CHUNK];
         int src_alive = 1;
         cmd_router_reset(&cmd_rt);      /* a new source may begin mid-frame */
+        /* LOG-liveness: only a daemon that armed the full mask watches. */
+        int rearm_on = cfg.rearm_idle_s > 0 && source_should_arm(cfg.source)
+                       && cfg.mask_mode == MASK_MAX;
+        long rearm_idle_ms = (long)cfg.rearm_idle_s * 1000;
+        long last_log_ms = now_ms(), last_arm_ms = last_log_ms;
+        struct loglive loglive;
+        loglive_reset(&loglive);
+        unsigned long rearms = 0;
         while (src_alive && !g_stop) {
+            if (g_stall_s)
+                alarm((unsigned)g_stall_s);   /* progress deadline */
+            if (rearm_on && cmd_client < 0 &&
+                rearm_due(now_ms(), last_log_ms, last_arm_ms, rearm_idle_ms)) {
+                rearms++;
+                logmsg("rearm: no LOG 0x10/0x98 frame for %ld s — re-arming "
+                       "(re-arm #%lu)", (now_ms() - last_log_ms) / 1000, rearms);
+                rx.len = 0;
+                if (arm_mask(src, &rx, cfg.ext_msg_f3, cfg.qsh_trace,
+                             cfg.log_types, cfg.nlog_types, cfg.only,
+                             cfg.f3_mute_first, cfg.f3_mute_last, cfg.nf3_mute,
+                             NULL, 0) < 0)   /* rearm_on implies MASK_MAX */
+                    logmsg("rearm: mask handshake failed (non-fatal; retry next window)");
+                if (cfg.events)
+                    arm_events(src, &rx);
+                /* Frames send_recv() read past were discarded; flush what is
+                 * buffered with RESTART so DGE1 consumers see the discontinuity. */
+                dsplit_reset(&split);
+                fo.nclients = nclients;
+                if (rx.len > 0)
+                    fanout_chunk(&fo, rx.buf, rx.len, 1);
+                nclients = compact_clients(clients, subs, nclients);
+                rx.len = 0;
+                loglive_reset(&loglive);
+                last_arm_ms = now_ms();
+                cmd_router_reset(&cmd_rt);
+            }
             struct pollfd pfds[4 + MAX_CLIENTS];
             int np = 0;
             int idx_src = np;
@@ -4053,6 +4513,8 @@ int main(int argc, char **argv)
                     fo.nclients = nclients;
                     fanout_chunk(&fo, chunk, (size_t)n, 0);
                     nclients = compact_clients(clients, subs, nclients);
+                    if (rearm_on && chunk_has_log_start(&loglive, chunk, (size_t)n))
+                        last_log_ms = now_ms();
                     /* Command client: reply-class frames only. The
                      * sinks above got the same bytes, replies included. */
                     if (cmd_client >= 0 &&
@@ -4067,6 +4529,15 @@ int main(int argc, char **argv)
         }
 
         /* src loop ended — tear down the source before respawn. */
+        alarm(0);   /* the respawn path is not the pump; no stall deadline */
+        /* A stop (not a source death, which respawns and re-arms) clears what
+         * this daemon armed while the source can still carry commands. */
+        if (g_stop && src_alive && src >= 0 && !cfg.leave_armed &&
+            source_should_arm(cfg.source) && cfg.mask_mode != MASK_NONE) {
+            rx.len = 0;
+            disarm_on_exit(src, &rx, cfg.ext_msg_f3, cfg.qsh_trace, cfg.events,
+                           3000, 2000, 2000);
+        }
         if (using_stdin) {
             /* EOF on stdin = diaggulp (the upstream) exited. There is nothing
              * to re-spawn and reading fd 0 again just returns EOF, so stop. Do

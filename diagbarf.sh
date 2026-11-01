@@ -41,11 +41,22 @@ fi
 [ -n "$DIAG_MASK" ]          && set -- "$@" --mask "$DIAG_MASK"
 [ "${DIAG_EXT_MSG_F3:-0}" = "1" ] && set -- "$@" --ext-msg-f3
 [ "${DIAG_QSH_TRACE:-0}" = "1" ] && set -- "$@" --qsh-trace
+[ "${DIAG_EVENTS:-0}" = "1" ]     && set -- "$@" --events   # 0x60 event reports
+[ "${DIAG_LEAVE_ARMED:-0}" = "1" ] && set -- "$@" --leave-armed   # skip the stop-time disarm
+[ -n "$DIAG_REARM_IDLE" ]    && set -- "$@" --rearm-idle "$DIAG_REARM_IDLE"   # LOG-liveness re-arm
+[ -n "$DIAG_STALL_WATCHDOG" ] && set -- "$@" --stall-watchdog "$DIAG_STALL_WATCHDOG"   # pump-stall exit
+[ -n "$DIAG_STALL_LOG" ]    && set -- "$@" --stall-log "$DIAG_STALL_LOG"
 [ -n "$DIAG_INTERNAL_PORT" ] && set -- "$@" --internal-port "$DIAG_INTERNAL_PORT"
 [ -n "$DIAG_RETRY" ]         && set -- "$@" --retry "$DIAG_RETRY"
 [ -n "$DIAG_SOCKET_LOG" ]    && set -- "$@" --diag-socket-log "$DIAG_SOCKET_LOG"
 # Opt-in DIAG command passthrough. A bare PORT binds 127.0.0.1.
 [ -n "$DIAG_CMD_LISTEN" ]    && set -- "$@" --cmd-listen "$DIAG_CMD_LISTEN"
+# Configurable passthrough policy: extend/restrict the allow-list
+# without rebuilding. Spec = OP[/SUB[/CMD]][,...]. Needs DIAG_CMD_LISTEN.
+# e.g. DIAG_CMD_ALLOW="0x9f,0x01,0x4b/0x12/0x218,0x4b/0x12/0x833" admits a
+# vendor log tool's (qlc) handshake opcodes; DIAG_CMD_BLOCK tightens.
+[ -n "$DIAG_CMD_ALLOW" ]     && set -- "$@" --cmd-allow "$DIAG_CMD_ALLOW"
+[ -n "$DIAG_CMD_BLOCK" ]     && set -- "$@" --cmd-block "$DIAG_CMD_BLOCK"
 
 # DIAG source: socket-log (default, captive OEM diag_socket_log), diag-dev
 # (native kernel /dev/diag, zero-dependency — SDX55 M2000, no diag_socket_log), or
