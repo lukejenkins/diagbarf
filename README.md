@@ -377,7 +377,7 @@ filtered UDP destination's DGE1 datagrams are cut on frame boundaries (only a
 single frame longer than one datagram is split). Unfiltered sinks receive the raw
 stream exactly as without the flag. The classifier reads only the first 32
 escaped bytes of each frame, and it is tested against the same vectors as the
-Python `diagmunge.framefilter` (`tests/diag_peek_vectors.json`).
+Python `diagmunge.framefilter` ([`tests/diag_peek_vectors.json`](https://github.com/lukejenkins/diagbarf/blob/main/tests/diag_peek_vectors.json)).
 
 ## F3 ext-msg debug stream (plaintext + QSR4)
 

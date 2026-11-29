@@ -67,14 +67,21 @@ $(BIN): $(SRC)
 	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
 	@ls -lh $@
 	@file $@
-	@$(MAKE) --no-print-directory verify
+	$(VERIFY_ARMV7)
 
 # Hard fail if the binary is not armv7 + VFP (would silently mis-run on the modem).
+# Shared recipe, NOT a recursive `$(MAKE) verify` from the $(BIN) rule: verify
+# depends on $(BIN), so under `make -B` (inherited via MAKEFLAGS) every nested
+# make would rebuild $(BIN) and recurse again, forever. Keep it a shared recipe.
+define VERIFY_ARMV7
+@$(READELF) -A $(BIN) | grep -q 'Tag_CPU_arch: v7' \
+  && $(READELF) -A $(BIN) | grep -q 'Tag_ABI_VFP_args: VFP registers' \
+  && echo "verify: OK (armv7 + VFP hard-float)" \
+  || (echo "verify: FAIL — wrong ABI tags" >&2; exit 1)
+endef
+
 verify: $(BIN)
-	@$(READELF) -A $(BIN) | grep -q 'Tag_CPU_arch: v7' \
-	  && $(READELF) -A $(BIN) | grep -q 'Tag_ABI_VFP_args: VFP registers' \
-	  && echo "verify: OK (armv7 + VFP hard-float)" \
-	  || (echo "verify: FAIL — wrong ABI tags" >&2; exit 1)
+	$(VERIFY_ARMV7)
 
 clean:
 	rm -f $(BIN) diagbarf-x86_64 diagbarf-aarch64 diagbarf-i686
@@ -96,6 +103,13 @@ X86_64_READELF  ?= x86_64-linux-gnu-readelf
 AARCH64_CC       = aarch64-linux-gnu-gcc
 AARCH64_READELF ?= aarch64-linux-gnu-readelf
 
+# $(call VERIFY_ELF_MACHINE,readelf,binary,grep,pattern,ok-label,fail-label):
+# inline ELF Machine check shared by each host binary rule and its verify-*
+# target (no recursive $(MAKE) — see VERIFY_ARMV7 above for why).
+VERIFY_ELF_MACHINE = @$(1) -h $(2) | $(3) $(4) \
+  && echo "verify: OK ($(5))" \
+  || (echo "verify: FAIL — $(6)" >&2; exit 1)
+
 host: host-x86_64 host-aarch64
 
 host-x86_64: diagbarf-x86_64
@@ -103,24 +117,20 @@ diagbarf-x86_64: $(SRC)
 	$(X86_64_CC) $(HOST_CFLAGS) -o $@ $< $(LDLIBS)
 	@ls -lh $@
 	@file $@
-	@$(MAKE) --no-print-directory verify-host-x86_64
+	$(call VERIFY_ELF_MACHINE,$(X86_64_READELF),diagbarf-x86_64,grep -q,'Machine:.*X86-64',x86-64 host,not an x86-64 ELF)
 
 verify-host-x86_64: diagbarf-x86_64
-	@$(X86_64_READELF) -h diagbarf-x86_64 | grep -q 'Machine:.*X86-64' \
-	  && echo "verify: OK (x86-64 host)" \
-	  || (echo "verify: FAIL — not an x86-64 ELF" >&2; exit 1)
+	$(call VERIFY_ELF_MACHINE,$(X86_64_READELF),diagbarf-x86_64,grep -q,'Machine:.*X86-64',x86-64 host,not an x86-64 ELF)
 
 host-aarch64: diagbarf-aarch64
 diagbarf-aarch64: $(SRC)
 	$(AARCH64_CC) $(HOST_CFLAGS) -o $@ $< $(LDLIBS)
 	@ls -lh $@
 	@file $@
-	@$(MAKE) --no-print-directory verify-host-aarch64
+	$(call VERIFY_ELF_MACHINE,$(AARCH64_READELF),diagbarf-aarch64,grep -q,'Machine:.*AArch64',aarch64 host,not an aarch64 ELF)
 
 verify-host-aarch64: diagbarf-aarch64
-	@$(AARCH64_READELF) -h diagbarf-aarch64 | grep -q 'Machine:.*AArch64' \
-	  && echo "verify: OK (aarch64 host)" \
-	  || (echo "verify: FAIL — not an aarch64 ELF" >&2; exit 1)
+	$(call VERIFY_ELF_MACHINE,$(AARCH64_READELF),diagbarf-aarch64,grep -q,'Machine:.*AArch64',aarch64 host,not an aarch64 ELF)
 
 # --- RIS-9260 RSU build: diagbarf ON the i686 RSU, --source usbfs -----
 # Override the compiler on hosts without the i686-linux-gnu cross-gcc, e.g.
@@ -133,12 +143,10 @@ diagbarf-i686: $(SRC)
 	$(I686_CC) $(HOST_CFLAGS) -o $@ $< $(LDLIBS)
 	@ls -lh $@
 	@file $@
-	@$(MAKE) --no-print-directory verify-i686
+	$(call VERIFY_ELF_MACHINE,$(I686_READELF),diagbarf-i686,grep -qE,'Machine:.*(Intel 80386|80386)',i686 RSU,not an i686/80386 ELF)
 
 verify-i686: diagbarf-i686
-	@$(I686_READELF) -h diagbarf-i686 | grep -qE 'Machine:.*(Intel 80386|80386)' \
-	  && echo "verify: OK (i686 RSU)" \
-	  || (echo "verify: FAIL — not an i686/80386 ELF" >&2; exit 1)
+	$(call VERIFY_ELF_MACHINE,$(I686_READELF),diagbarf-i686,grep -qE,'Machine:.*(Intel 80386|80386)',i686 RSU,not an i686/80386 ELF)
 
 # --- host unit tests (system gcc, x86_64; also runs on macOS clang) ------
 HOSTCC ?= gcc

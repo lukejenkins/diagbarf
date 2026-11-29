@@ -202,7 +202,7 @@
 /* DIAG_SERV (subsystem 0x12): the QShrink4 qdb file server. Requests are
  * [0x80][0x12][cmd 0x16][ver][format_id u16][record_type u16], record_type
  * 0..3 = FILE_LIST / OPEN / READ / CLOSE — a read-only file pull. The diag_id
- * binding query rides 0x4B/0x12 cmd 0x0222 (libs/diaggrok diag_serv_client.py). */
+ * binding query rides 0x4B/0x12 cmd 0x0222 (libs/diagmunge diag_serv_cmd.py). */
 #define DIAG_SUBSYS_DIAG_SERV    0x12
 #define DIAG_SERV_FILE_CMD       0x16
 #define DIAG_SERV_RECORD_MAX     3       /* CLOSE */
@@ -296,6 +296,13 @@ struct config {
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_signal(int s) { (void)s; g_stop = 1; }
+/* SIGUSR1, installed WITHOUT SA_RESTART: interrupts the diag-dev bridge's
+ * blocked read() at shutdown. diagchar can report POLLIN and then
+ * block in read() waiting for user-space data; once the stop-time disarm has
+ * silenced the stream that read never returns, and pthread_join() hung for
+ * minutes (M2000B: main in futex_wait, bridge in diagchar_read). */
+static void on_wake(int s) { (void)s; }
+static volatile sig_atomic_t g_diagdev_bridge_done = 0;
 
 /* ----------------------------------------------------------------------- */
 /* Small logging helper (stderr, line-buffered under systemd journal)      */
@@ -1011,6 +1018,18 @@ struct diagdev_ctx { int diag_fd; int sp_fd; };
 
 static void *diagdev_bridge(void *arg) {
     struct diagdev_ctx *c = arg;
+    {
+        /* Stop signals must land on the MAIN thread. Delivered here
+         * instead, SIGTERM only restarted our blocked diagchar read while main
+         * slept on in poll(): no disarm, no exit (M2000B). SIGUSR1
+         * stays deliverable: it is the shutdown wake for this thread. */
+        sigset_t ss;
+        sigemptyset(&ss);
+        sigaddset(&ss, SIGTERM);
+        sigaddset(&ss, SIGINT);
+        sigaddset(&ss, SIGHUP);
+        pthread_sigmask(SIG_BLOCK, &ss, NULL);
+    }
     uint8_t rd[262144];                 /* from /dev/diag */
     uint8_t wr[8192];                   /* accumulate cmd frames from src side */
     size_t wlen = 0;
@@ -1085,6 +1104,7 @@ static void *diagdev_bridge(void *arg) {
     close(c->diag_fd);
     close(c->sp_fd);
     free(c);
+    g_diagdev_bridge_done = 1;
     return NULL;
 }
 
@@ -1115,6 +1135,7 @@ static int start_diag_dev_source(const char *path, pthread_t *tid_out) {
     struct diagdev_ctx *c = malloc(sizeof *c);
     if (!c) { logmsg("diag-dev: OOM"); close(dfd); close(sp[0]); close(sp[1]); return -1; }
     c->diag_fd = dfd; c->sp_fd = sp[1];
+    g_diagdev_bridge_done = 0;
     if (pthread_create(tid_out, NULL, diagdev_bridge, c) != 0) {
         logmsg("pthread_create bridge failed");
         close(dfd); close(sp[0]); close(sp[1]); free(c); return -1;
@@ -3701,6 +3722,13 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    {
+        struct sigaction wa;
+        memset(&wa, 0, sizeof wa);
+        wa.sa_handler = on_wake;           /* no SA_RESTART: read() -> EINTR */
+        sigemptyset(&wa.sa_mask);
+        sigaction(SIGUSR1, &wa, NULL);
+    }
 
     struct config cfg;
     memset(&cfg, 0, sizeof cfg);
@@ -4553,6 +4581,13 @@ int main(int argc, char **argv)
                                          * it releases the usbfs interface /
                                          * reverts the /dev/diag MD session on
                                          * its side before exiting */
+            if (bridge_tid && using_diag_dev) {
+                /* repeat: a wake landing between poll() and read() is lost */
+                while (!g_diagdev_bridge_done) {
+                    pthread_kill(bridge_tid, SIGUSR1);
+                    usleep(200000);
+                }
+            }
             if (bridge_tid) pthread_join(bridge_tid, NULL);
         } else {
             close(src);
