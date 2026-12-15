@@ -10,6 +10,8 @@ researchers, and cellular enthusiasts who want their modem's DIAG stream
 somewhere they can actually work with it. In its `diag-dev` mode it runs as a
 single static binary with no external dependencies.
 
+Why-not-Rust: one of its five targets is MIPS32r2 big-endian soft-float (a GL.iNet GL-XE300), which is Rust tier 3: nightly, build-std and still a musl sysroot from outside Rust. It also mirrors the kernel's diagchar ioctl structs from C headers.
+
 ```
  modem AP ── diagbarf ─┬─▶ TCP listener  (a collector dials in)   raw HDLC
                        ├─▶ UDP broadcast (whole LAN)              DGE1 datagrams
@@ -487,8 +489,8 @@ diagbarf's output is deliberately simple so anything can consume it.
 
 **TCP sinks (listener + dial-out): raw HDLC.** Exactly the modem's DIAG framing —
 each packet is byte-stuffed (`0x7D`/`0x7E`) and delimited with `0x7E`, with a
-CRC-16 FCS. This is the same shape QCSuper/SCAT and friends already understand,
-so a raw HDLC capture is portable.
+CRC-16 FCS. That is the plain DIAG HDLC stream existing host-side decoders
+already read, so a raw HDLC capture is portable.
 
 **UDP sinks (broadcast + unicast): DGE1 datagrams.** Each datagram carries a
 12-byte header, then a chunk of the raw HDLC stream:
@@ -570,17 +572,7 @@ test.
 
 ## Acknowledgements & inspiration
 
-diagbarf exists because other people did great work in the open first. In
-particular:
-
-- **[Rayhunter](https://github.com/EFForg/rayhunter)** (EFF) was a direct trigger
-  for writing diagbarf. Rayhunter is an open-source IMSI-catcher / cell-site-simulator
-  detector that runs on an inexpensive hotspot and analyzes the Qualcomm DIAG/QMDL
-  stream on-device to surface surveillance. Watching a small Rust daemon read
-  `/dev/diag` right on the modem is what pushed us to build a clean, dependency-free
-  way to get that same raw DIAG firehose off the device and to wherever you want to
-  analyze it. We hope diagbarf turns out to be useful to the Rayhunter project and
-  its community in some way.
+diagbarf exists because other people did great work in the open first:
 
 - **[atcli_rust](https://github.com/1alessandro1/atcli_rust)** (by
   [@1alessandro1](https://github.com/1alessandro1)) was the inspiration for
@@ -589,14 +581,6 @@ particular:
   static binary with zero shared-library dependencies for embedded use. diagbarf
   aims to be the DIAG-egress companion to what atcli_rust does for AT commands — a
   standalone, statically-linked, on-device tool in the same spirit.
-
-- **QCSuper, SCAT (Signals Collecting And Tracing), and osmo-qcdiag** blazed the
-  trail. They documented Qualcomm's DIAG protocol in the open and are the reason a
-  tool like this can exist at all. diagbarf isn't a replacement for them — it makes
-  a different set of tradeoffs (a tiny, on-device egress daemon rather than a full
-  host-side analysis suite), and it's built to **compose** with that ecosystem, not
-  compete with it. If you want a full-featured host-side DIAG toolkit, go use them —
-  they're excellent, and diagbarf's raw-HDLC output feeds straight into them.
 
 ## License
 

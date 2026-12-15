@@ -25,9 +25,12 @@ static void test_wrap_prepends_type_header(void) {
 
 static void test_user_msgs_parses_count(void) {
     /* [type=0x20][num_data=2][len][frame][len][frame] */
+    /* /dev/diag headers are kernel ABI: host-order u32s, not wire LE. Build them
+     * natively so the test means the same thing on a big-endian host (mips). */
     uint8_t buf[64] = {0};
-    buf[0] = USER_SPACE_DATA_TYPE;              /* type word, LE */
-    buf[4] = 2;                                 /* num_data = 2 */
+    uint32_t type = USER_SPACE_DATA_TYPE, num_data = 2;
+    memcpy(buf, &type, 4);                      /* type word */
+    memcpy(buf + 4, &num_data, 4);              /* num_data = 2 */
     const uint8_t *msgs = NULL;
     int num = diagdev_user_msgs(buf, sizeof buf, &msgs);
     assert(num == 2);
@@ -46,9 +49,11 @@ static void test_user_msgs_skips_non_user_types(void) {
 
 static void test_next_msg_iterates_length_prefixed(void) {
     /* two length-prefixed HDLC frames: [3]{AB AB 7E} [2]{CD 7E} */
+    /* the u32 length prefixes are /dev/diag kernel ABI: host order */
     uint8_t m[32] = {0};
-    m[0]=3;  m[4]=0xAB; m[5]=0xAB; m[6]=0x7E;          /* len=3 frame */
-    m[7]=2;  m[11]=0xCD; m[12]=0x7E;                    /* len=2 frame */
+    uint32_t l3 = 3, l2 = 2;
+    memcpy(m, &l3, 4);     m[4]=0xAB; m[5]=0xAB; m[6]=0x7E;   /* len=3 frame */
+    memcpy(m + 7, &l2, 4); m[11]=0xCD; m[12]=0x7E;            /* len=2 frame */
     size_t off = 0, fl; const uint8_t *fp;
     assert(diagdev_next_msg(m, 13, &off, &fp, &fl) == 1);
     assert(fl == 3 && fp[0] == 0xAB && fp[2] == 0x7E);
@@ -167,7 +172,7 @@ static void test_bmx_frame_truncates_overlong_payload(void) {
     size_t n = bmx_frame_record(BMX_SRC_FIRST, 0, 0, big, sizeof big,
                                 out, sizeof out);
     assert(n == BMX_HDR_LEN + BMX_MAX_PAYLOAD);       /* clamped, not split */
-    uint16_t l16; memcpy(&l16, out + 12, 2);
+    uint16_t l16; l16 = get_le16(out + 12);
     assert(l16 == BMX_MAX_PAYLOAD);
     printf("ok bmx_frame_truncates_overlong_payload\n");
 }

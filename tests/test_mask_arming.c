@@ -140,7 +140,7 @@ static void test_get_mask_request_layout(void) {
     assert(n == 5);
     assert(out[0] == EXT_MSG_GET_BUILD_MASK);
     uint16_t first, last;
-    memcpy(&first, out + 1, 2); memcpy(&last, out + 3, 2);
+    first = get_le16(out + 1); last = get_le16(out + 3);
     assert(first == 0 && last == 120);
     /* runtime read form */
     assert(build_ext_msg_get_mask_request(EXT_MSG_GET_RT_MASK, 0, 1, out,
@@ -166,12 +166,12 @@ static void test_set_rt_mask_layout_and_derived_last(void) {
     assert(n == 7 + 3 * 4);
     assert(out[0] == EXT_MSG_SET_RT_MASK);
     uint16_t first, last, reserved;
-    memcpy(&first, out + 1, 2);
-    memcpy(&last, out + 3, 2);
-    memcpy(&reserved, out + 5, 2);
+    first = get_le16(out + 1);
+    last = get_le16(out + 3);
+    reserved = get_le16(out + 5);
     assert(first == 0 && last == 2 && reserved == 0);   /* last = first + n - 1 */
     uint32_t m0, m1, m2;
-    memcpy(&m0, out + 7, 4); memcpy(&m1, out + 11, 4); memcpy(&m2, out + 15, 4);
+    m0 = get_le32(out + 7); m1 = get_le32(out + 11); m2 = get_le32(out + 15);
     assert(m0 == 0x1F && m1 == 0x00 && m2 == 0x03);
     printf("ok SET_RT_MASK layout, reserved u16, derived last\n");
 }
@@ -189,12 +189,12 @@ static void test_mask_table_reply_roundtrip(void) {
     uint8_t body[7 + 2 * 4];
     body[0] = EXT_MSG_GET_BUILD_MASK;
     uint16_t first = 0, last = 1, status = 0;
-    memcpy(body + 1, &first, 2);
-    memcpy(body + 3, &last, 2);
-    memcpy(body + 5, &status, 2);
+    put_le16(body + 1, first);
+    put_le16(body + 3, last);
+    put_le16(body + 5, status);
     uint32_t in0 = 0x1F, in1 = 0x00;
-    memcpy(body + 7, &in0, 4);
-    memcpy(body + 11, &in1, 4);
+    put_le32(body + 7, in0);
+    put_le32(body + 11, in1);
     uint8_t sub; uint16_t pf, pl, ps; uint32_t masks[8];
     int nm = parse_ext_msg_mask_table_reply(body, sizeof body, &sub, &pf, &pl,
                                             &ps, masks, 8);
@@ -237,12 +237,12 @@ static void test_mask_table_reply_reports_total_but_caps_writes(void) {
     uint8_t body[7 + 5 * 4];
     body[0] = EXT_MSG_GET_BUILD_MASK;
     uint16_t first = 0, last = 4, status = 0;
-    memcpy(body + 1, &first, 2);
-    memcpy(body + 3, &last, 2);
-    memcpy(body + 5, &status, 2);
+    put_le16(body + 1, first);
+    put_le16(body + 3, last);
+    put_le16(body + 5, status);
     for (int i = 0; i < 5; i++) {
         uint32_t v = 0xA0u + (uint32_t)i;
-        memcpy(body + 7 + i * 4, &v, 4);
+        put_le32(body + 7 + i * 4, v);
     }
     uint32_t masks[3] = { 0xDEAD, 0xDEAD, 0xDEAD };
     int nm = parse_ext_msg_mask_table_reply(body, sizeof body, NULL, NULL, NULL,
@@ -259,9 +259,9 @@ static void test_build_then_parse_capability_roundtrip(void) {
     uint8_t reply[7 + 3 * 4];
     reply[0] = EXT_MSG_GET_BUILD_MASK;
     uint16_t f = 0, l = 2, st = 0;
-    memcpy(reply + 1, &f, 2); memcpy(reply + 3, &l, 2); memcpy(reply + 5, &st, 2);
+    put_le16(reply + 1, f); put_le16(reply + 3, l); put_le16(reply + 5, st);
     uint32_t caps[] = { 0xFFFFFFFF, 0, 0x0F };
-    memcpy(reply + 7, caps, sizeof caps);
+    for (size_t i = 0; i < 3; i++) put_le32(reply + 7 + i * 4, caps[i]);
     uint32_t got[8];
     int nm = parse_ext_msg_mask_table_reply(reply, sizeof reply, NULL, NULL,
                                             NULL, NULL, got, 8);
@@ -270,7 +270,7 @@ static void test_build_then_parse_capability_roundtrip(void) {
     size_t sn = build_ext_msg_set_rt_mask(0, got, nm, set, sizeof set);
     assert(sn == 7 + 3 * 4);
     uint32_t back0, back2;
-    memcpy(&back0, set + 7, 4); memcpy(&back2, set + 15, 4);
+    back0 = get_le32(set + 7); back2 = get_le32(set + 15);
     assert(back0 == 0xFFFFFFFF && back2 == 0x0F);   /* build levels reused verbatim */
     printf("ok GET_BUILD_MASK levels feed SET_RT_MASK verbatim\n");
 }

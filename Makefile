@@ -27,6 +27,8 @@
 #   make host-x86_64   — static x86-64 host binary  -> diagbarf-x86_64
 #   make host-aarch64  — static aarch64 host binary -> diagbarf-aarch64
 #   make i686          — static i686 binary          -> diagbarf-i686 (RIS-9260 RSU)
+#   make host-mips     — static MIPS32r2 BE soft-float -> diagbarf-mips (OpenWrt mips_24kc,
+#                        e.g. a GL.iNet GL-XE300); built with zig cc (bundled musl)
 #   make clean         — remove all built binaries
 #
 # Requirements:
@@ -58,8 +60,8 @@ BIN     = diagbarf
 SRC     = diagbarf.c
 LDLIBS  = -lpthread
 
-.PHONY: all verify clean host host-x86_64 host-aarch64 i686 \
-        verify-host-x86_64 verify-host-aarch64 verify-i686
+.PHONY: all verify clean host host-x86_64 host-aarch64 i686 host-mips \
+        verify-host-x86_64 verify-host-aarch64 verify-i686 verify-host-mips
 
 all: $(BIN)
 
@@ -84,7 +86,7 @@ verify: $(BIN)
 	$(VERIFY_ARMV7)
 
 clean:
-	rm -f $(BIN) diagbarf-x86_64 diagbarf-aarch64 diagbarf-i686
+	rm -f $(BIN) diagbarf-x86_64 diagbarf-aarch64 diagbarf-i686 diagbarf-mips
 
 # --- host builds: diagbarf ON a jump box, --source hdlc-chardev ------
 # Same source, same version stamp, static per-arch, verified by ELF
@@ -147,6 +149,29 @@ diagbarf-i686: $(SRC)
 
 verify-i686: diagbarf-i686
 	$(call VERIFY_ELF_MACHINE,$(I686_READELF),diagbarf-i686,grep -qE,'Machine:.*(Intel 80386|80386)',i686 RSU,not an i686/80386 ELF)
+
+# --- OpenWrt mips_24kc build: diagbarf ON a GL.iNet GL-XE300, --source
+# hdlc-chardev on the EG120K's /dev/ttyUSB0. MIPS32r2 big-endian, soft-float
+# (the 24Kc has no FPU; OpenWrt ath79 is soft-float), static musl. zig cc
+# bundles the musl sysroot, so no mips cross-gcc is needed. Big-endian is why
+# every DIAG wire field goes through put_le*/get_le*; run the unit tests under
+# qemu-mips to check it:
+#   zig cc -target mips-linux-musleabi -mcpu=mips32r2 -static -I. -pthread \
+#       -o t tests/test_mask_arming.c && qemu-mips ./t
+MIPS_CC      ?= zig cc -target mips-linux-musleabi -mcpu=mips32r2
+MIPS_READELF ?= readelf
+
+host-mips: diagbarf-mips
+diagbarf-mips: $(SRC)
+	$(MIPS_CC) $(HOST_CFLAGS) -o $@ $< $(LDLIBS)
+	@ls -lh $@
+	@file $@
+	$(call VERIFY_ELF_MACHINE,$(MIPS_READELF),diagbarf-mips,grep -qE,'Data:.*big endian',mips BE (data),not a big-endian ELF)
+	$(call VERIFY_ELF_MACHINE,$(MIPS_READELF),diagbarf-mips,grep -q,'Machine:.*MIPS',mips_24kc host,not a MIPS ELF)
+
+verify-host-mips: diagbarf-mips
+	$(call VERIFY_ELF_MACHINE,$(MIPS_READELF),diagbarf-mips,grep -qE,'Data:.*big endian',mips BE (data),not a big-endian ELF)
+	$(call VERIFY_ELF_MACHINE,$(MIPS_READELF),diagbarf-mips,grep -q,'Machine:.*MIPS',mips_24kc host,not a MIPS ELF)
 
 # --- host unit tests (system gcc, x86_64; also runs on macOS clang) ------
 HOSTCC ?= gcc

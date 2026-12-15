@@ -90,6 +90,27 @@
 #include "diagchar_md.h"
 #include "presets_gnss.h"   /* generated from the diagmunge GNSS preset */
 
+/* DIAG and the DGE1/BMX framings are little-endian on the wire. Earlier builds
+ * memcpy'd host integers straight into frames, which is only right on an LE
+ * host (armv7, x86, aarch64). These helpers make every wire field explicit so a
+ * big-endian host (a mips_24kc GL.iNet GL-XE300) builds the same
+ * bytes. The /dev/diag kernel-ABI headers (USER_SPACE_DATA_TYPE etc.) are
+ * host-order by definition and deliberately stay native. */
+static inline void put_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+}
+static inline void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static inline uint16_t get_le16(const uint8_t *p) {
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+static inline uint32_t get_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 /* ----------------------------------------------------------------------- */
 /* Constants                                                               */
 /* ----------------------------------------------------------------------- */
@@ -636,8 +657,8 @@ static int write_all(int fd, const uint8_t *p, size_t n)
  * Empirically pinned on the M2000 (SDX55, kernel 4.14.117) — see session note.
  *
  * Data-type word: the *kernel char-device* value differs from the diag-router
- * Unix-socket value used in diagrooter.c (0). QCSuper's USER_SPACE_DATA_TYPE
- * (0x20) is the one /dev/diag uses.
+ * Unix-socket value used in diagrooter.c (0). USER_SPACE_DATA_TYPE (0x20,
+ * measured on the M2000 as above) is the one /dev/diag uses.
  *
  * WRITE format:  [type:u32 = USER_SPACE_DATA_TYPE][HDLC-encoded command].
  *   write() to /dev/diag is all-or-nothing and returns 0 (accepted/queued),
@@ -961,9 +982,8 @@ static size_t bmx_frame_record(uint8_t tag, uint8_t flags, uint32_t seq,
     out[5] = tag;
     out[6] = flags;
     out[7] = 0;                              /* reserved */
-    memcpy(out + 8, &seq, 4);                /* host LE (armv7/i686 LE) == wire */
-    uint16_t l16 = (uint16_t)len;
-    memcpy(out + 12, &l16, 2);
+    put_le32(out + 8, seq);                  /* wire LE on any host */
+    put_le16(out + 12, (uint16_t)len);
     if (len)
         memcpy(out + BMX_HDR_LEN, payload, len);
     return BMX_HDR_LEN + len;
@@ -2142,12 +2162,10 @@ static size_t qsh_trace_arm_payload(uint8_t *out, size_t cap)
         1u, 1u,                                    /* word_a, word_b */
         (uint32_t)n,                               /* count */
     };
-    memcpy(out + o, hdr, sizeof hdr); o += sizeof hdr;
+    for (size_t i = 0; i < 4; i++) { put_le32(out + o, hdr[i]); o += 4; }
     for (size_t i = 0; i < n; i++) {
-        uint16_t ssid = qsh_trace_golden_pairs[i][0];
-        uint16_t lvl  = qsh_trace_golden_pairs[i][1];
-        memcpy(out + o, &ssid, 2); o += 2;
-        memcpy(out + o, &lvl, 2);  o += 2;
+        put_le16(out + o, qsh_trace_golden_pairs[i][0]); o += 2;   /* ssid */
+        put_le16(out + o, qsh_trace_golden_pairs[i][1]); o += 2;   /* level */
     }
     return o;
 }
@@ -2202,8 +2220,8 @@ static size_t build_ext_msg_get_mask_request(uint8_t sub, uint16_t first,
     if (last < first || outcap < 5)
         return 0;
     out[0] = sub;
-    memcpy(out + 1, &first, 2);
-    memcpy(out + 3, &last, 2);
+    put_le16(out + 1, first);
+    put_le16(out + 3, last);
     return 5;
 }
 
@@ -2223,13 +2241,12 @@ static size_t build_ext_msg_set_rt_mask(uint16_t first, const uint32_t *levels,
     if (outcap < need)
         return 0;
     uint16_t last = (uint16_t)(first + n - 1);
-    uint16_t reserved = 0;
     out[0] = EXT_MSG_SET_RT_MASK;
-    memcpy(out + 1, &first, 2);
-    memcpy(out + 3, &last, 2);
-    memcpy(out + 5, &reserved, 2);
+    put_le16(out + 1, first);
+    put_le16(out + 3, last);
+    put_le16(out + 5, 0);                     /* reserved */
     for (int i = 0; i < n; i++)
-        memcpy(out + 7 + (size_t)i * 4, &levels[i], 4);
+        put_le32(out + 7 + (size_t)i * 4, levels[i]);
     return need;
 }
 
@@ -2304,12 +2321,12 @@ static int parse_ext_msg_mask_table_reply(const uint8_t *body, int len,
         return -1;
     int nmask = payload / 4;
     if (sub)    *sub = body[0];
-    if (first)  memcpy(first, body + 1, 2);
-    if (last)   memcpy(last, body + 3, 2);
-    if (status) memcpy(status, body + 5, 2);
+    if (first)  *first  = get_le16(body + 1);
+    if (last)   *last   = get_le16(body + 3);
+    if (status) *status = get_le16(body + 5);
     int nout = nmask < maskcap ? nmask : maskcap;
     for (int i = 0; i < nout; i++)
-        memcpy(&masks[i], body + EXT_MSG_MASK_TABLE_HDR_LEN + (size_t)i * 4, 4);
+        masks[i] = get_le32(body + EXT_MSG_MASK_TABLE_HDR_LEN + (size_t)i * 4);
     return nmask;
 }
 
@@ -2541,7 +2558,7 @@ static int disarm_plan(int ext_msg_f3, int qsh_trace, int events,
         q[0] = QSH_TRACE_SUBSYS_ID;
         q[1] = (uint8_t)(QSH_TRACE_MASKSET_SET & 0xFF);
         q[2] = (uint8_t)((QSH_TRACE_MASKSET_SET >> 8) & 0xFF);
-        memcpy(q + 3, words, sizeof words);
+        for (size_t w = 0; w < 4; w++) put_le32(q + 3 + w * 4, words[w]);
         out[n].len = 3 + sizeof words;
         n++;
     }
@@ -2682,16 +2699,16 @@ static int arm_mask(int src, struct rxbuf *rx, int ext_msg_f3, int qsh_trace,
         logmsg("mask: RETRIEVE_RANGES response too short (%d bytes)", rlen);
         return -1;
     }
-    uint32_t operation, status;
-    memcpy(&operation, resp + 3, 4);
-    memcpy(&status, resp + 7, 4);
+    uint32_t operation = get_le32(resp + 3);
+    uint32_t status    = get_le32(resp + 7);
     if (operation != LOG_CFG_RETRIEVE_RANGES || status != LOG_CFG_SUCCESS) {
         logmsg("mask: RETRIEVE_RANGES op=%u status=%u (expected 1/0)",
                operation, status);
         return -1;
     }
     uint32_t bitsizes[NUM_LOG_TYPES];
-    memcpy(bitsizes, resp + 11, NUM_LOG_TYPES * 4);
+    for (int i = 0; i < NUM_LOG_TYPES; i++)
+        bitsizes[i] = get_le32(resp + 11 + (size_t)i * 4);
 
     /* Order the types to arm (priority-first so a busy type's flood does not
      * bury the SET_MASK response of the plane we actually want). A
@@ -2710,10 +2727,9 @@ static int arm_mask(int src, struct rxbuf *rx, int ext_msg_f3, int qsh_trace,
         uint8_t *p = malloc(plen);
         if (!p) { logmsg("mask: OOM"); return -1; }
         memset(p, 0, 3);
-        uint32_t op3 = LOG_CFG_SET_MASK;
-        memcpy(p + 3, &op3, 4);
-        memcpy(p + 7, &lt, 4);
-        memcpy(p + 11, &bs, 4);
+        put_le32(p + 3, LOG_CFG_SET_MASK);
+        put_le32(p + 7, lt);
+        put_le32(p + 11, bs);
         int ncodes_here = (int)bs;
         if (codes) {                      /* --mask gnss: only the preset's bits */
             ncodes_here = fill_code_mask(lt, bs, codes, ncodes, p + 15, mbytes);
@@ -2742,8 +2758,7 @@ static int arm_mask(int src, struct rxbuf *rx, int ext_msg_f3, int qsh_trace,
         uint8_t e[7];
         e[0] = EXT_MSG_SET_ALL_RT_MASKS;
         e[1] = 0; e[2] = 0;
-        uint32_t all = EXT_MSG_ALL_LEVELS;
-        memcpy(e + 3, &all, 4);
+        put_le32(e + 3, EXT_MSG_ALL_LEVELS);
         int er = send_recv(src, rx, DIAG_EXT_MSG_CONFIG_F, e, sizeof e, 10000,
                            resp, sizeof resp);
         if (er >= 0) {
@@ -2824,8 +2839,7 @@ static int arm_mask(int src, struct rxbuf *rx, int ext_msg_f3, int qsh_trace,
             if (qr < 0) {
                 logmsg("mask: QSH-trace 0x9001 arm failed/timeout (non-fatal)");
             } else if (qr >= 7) {
-                uint32_t qstatus;
-                memcpy(&qstatus, resp + 3, 4);
+                uint32_t qstatus = get_le32(resp + 3);
                 logmsg("mask: QSH-trace 0x9001 maskset SET status=%u (%zu pairs)",
                        qstatus, (size_t)QSH_TRACE_NPAIRS);
             } else {
@@ -2880,10 +2894,8 @@ static void udp_send_chunk(struct udp_sink *s, const uint8_t *data, size_t len,
         memcpy(dgram, DGE_MAGIC, 4);
         dgram[4] = DGE_VERSION;
         dgram[5] = (uint8_t)(first ? DGE_FLAG_RESTART : 0);
-        uint32_t seq = s->seq++;
-        memcpy(dgram + 6, &seq, 4);          /* host LE (armv7 LE); host==wire */
-        uint16_t l16 = (uint16_t)take;
-        memcpy(dgram + 10, &l16, 2);
+        put_le32(dgram + 6, s->seq++);       /* wire LE on any host */
+        put_le16(dgram + 10, (uint16_t)take);
         memcpy(dgram + DGE_HDR_LEN, data + off, take);
         /* destlen == 0 means a connected socket (the host tests' socketpair):
          * pass NULL, since macOS rejects a non-NULL addr with len 0 (EINVAL)

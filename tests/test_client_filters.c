@@ -523,7 +523,7 @@ static void test_fanout_full_filtered_pending(void)
         if (r <= 0) break;
         assert(!memcmp(dg, DGE_MAGIC, 4));
         uint16_t l16;
-        memcpy(&l16, dg + 10, 2);
+        l16 = get_le16(dg + 10);
         assert((size_t)r == (size_t)DGE_HDR_LEN + l16 && l16 <= DGE_MAX_PAYLOAD);
         if (ndg == 0) restart_seen = dg[5] & DGE_FLAG_RESTART;
         else assert(!(dg[5] & DGE_FLAG_RESTART));

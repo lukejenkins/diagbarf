@@ -76,9 +76,9 @@ static void test_udp_passthrough_bytes_intact(void) {
     assert(memcmp(buf, DGE_MAGIC, 4) == 0);
     assert(buf[4] == DGE_VERSION);
     assert(buf[5] == DGE_FLAG_RESTART);        /* restart flag honored */
-    uint32_t seq; memcpy(&seq, buf + 6, 4);
+    uint32_t seq; seq = get_le32(buf + 6);
     assert(seq == 0);                          /* first datagram */
-    uint16_t l16; memcpy(&l16, buf + 10, 2);
+    uint16_t l16; l16 = get_le16(buf + 10);
     assert(l16 == sizeof raw);
     assert(memcmp(buf + DGE_HDR_LEN, raw, sizeof raw) == 0);  /* bytes intact */
     close(sv[0]); close(sv[1]);
@@ -103,13 +103,13 @@ static void test_udp_passthrough_splits_oversized_with_seq(void) {
     uint8_t buf[DGE_HDR_LEN + DGE_MAX_PAYLOAD];
     ssize_t n0 = recv(sv[1], buf, sizeof buf, 0);
     assert(n0 == (ssize_t)(DGE_HDR_LEN + DGE_MAX_PAYLOAD));
-    uint32_t seq0; memcpy(&seq0, buf + 6, 4);
+    uint32_t seq0; seq0 = get_le32(buf + 6);
     assert(seq0 == 0);
     assert(memcmp(buf + DGE_HDR_LEN, big, DGE_MAX_PAYLOAD) == 0);
 
     ssize_t n1 = recv(sv[1], buf, sizeof buf, 0);
     assert(n1 == (ssize_t)(DGE_HDR_LEN + 100));
-    uint32_t seq1; memcpy(&seq1, buf + 6, 4);
+    uint32_t seq1; seq1 = get_le32(buf + 6);
     assert(seq1 == 1);                         /* seq advanced */
     assert(memcmp(buf + DGE_HDR_LEN, big + DGE_MAX_PAYLOAD, 100) == 0);
 
