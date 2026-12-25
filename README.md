@@ -58,6 +58,11 @@ Pick with `--source` (or `DIAG_SOURCE=` in `diagbarf.conf`):
 (type-`0x20` framing; all-or-nothing `write()`; MD reads are `[type][num_data]`
 plus per-message `[len][HDLC]`) directly in the daemon, so a device that ships no
 vendor DIAG binary still works with nothing but this one static executable.
+The bridge is two threads: one blocks in `read()` on `/dev/diag` and
+feeds the fan-out core, the other forwards commands to `/dev/diag`, so a command
+does not wait for inbound data. The bridge stays up after SIGTERM until the
+stop-time disarm has run; closing the source side ends it. The `usbfs` bridge
+stays up for the disarm in the same way.
 
 **`hdlc-chardev` runs diagbarf on a jump box, not on the modem.** The modem
 exposes the same DIAG firehose at a serial-like chardev that already speaks full
@@ -85,7 +90,8 @@ never reach this modem — the project's one healthy MDM9150. The one exception 
 the loopback [`--cmd-listen`](#standard-diag-command-passthrough---cmd-listen-loopback)
 channel: the gate also admits exactly the passthrough allow-list (EFS2, NV
 read/write, read-only identity); `0x29` and FTM stay refused either way. Ported from the
-v2xph `diag_usb.py` + `v2x_diag_capture.py` reference tools.
+project's Python usbfs DIAG reference tools, `diag_usb.py` and
+`v2x_diag_capture.py`.
 
 ## Supported devices (validated)
 
@@ -265,7 +271,7 @@ host side:
 > `--no-mask`. The daemon owns the wire; consumers just read it. Anything a
 > client sends on a data sink is read and discarded. The **only** way to send the
 > modem a command is the separate `--cmd-listen` channel below (standard, but
-> loopback-only), and even that refuses every mask-changing opcode.
+> loopback-only), and even that refuses every request that changes a mask.
 
 ## Standard: DIAG command passthrough (`--cmd-listen`, loopback)
 
@@ -296,7 +302,7 @@ How it behaves:
 |---|---|
 | **Clients** | One at a time. A second connection is accepted and closed at once (logged). |
 | **Requests** | Whole HDLC frames (`payload ‖ CRC-16 LE`, escaped, `0x7E`-terminated). Each is reassembled across reads, **CRC-verified**, policy-checked, then **re-encoded** and written to the modem as one unit. The modem receives the canonical encoding of the exact bytes the policy saw, never the client's own spelling. Requests larger than 2046 decoded bytes are refused. |
-| **Replies** | The command client receives **only** reply-class frames: replies to the allowed opcodes (DIAG replies echo the request opcode) and the DIAG error replies `0x13`/`0x14`/`0x15`/`0x18`. It does **not** receive the firehose. The normal sinks are unchanged and still carry every byte, replies included. |
+| **Replies** | The command client receives **only** reply-class frames: replies to the allowed opcodes (DIAG replies echo the request opcode) and the DIAG error replies `0x13`/`0x14`/`0x15`/`0x18`, plus `0x42` (service code not entered) and `0x47` (security not unlocked), which a protected NV item answers with. Routing starts with the first request after connect: diagbarf tracks whether the modem stream is between frames, so the first reply is not mistaken for the tail of an earlier frame. (A source that has delivered no bytes at all since diagbarf opened it has an unknown phase, and there the first reply can still be dropped.) It does **not** receive the firehose. The normal sinks are unchanged and still carry every byte, replies included. |
 | **Slow client** | Never stalls the firehose. If its socket buffer is full, a whole reply is dropped (logged). A torn write closes the client. |
 | **Serialization** | diagbarf's own mask arming finishes before the pump starts, and client frames are written only from the pump, whole. The two can never interleave on the wire. |
 | **Audit** | One log line per request: `cmd: FORWARDED op=0x4B subsys=0x13 cmd=0x0002 len=…` or `cmd: REFUSED …` (NV requests log the item number). On the RIS-9260, stderr goes to syslog. |
@@ -311,16 +317,36 @@ How it behaves:
 | `0x1D` | DIAG_TS_F: read the modem ts64 clock (the host time anchor) |
 | `0x80` subsystem `0x12` cmd `0x16`, record 0–3 | DIAG_SERV qdb pull: FILE_LIST / OPEN / READ / CLOSE. Read-only |
 | `0x4B` subsystem `0x12` cmd `0x0222` | DIAG_SERV diag_id-binding query. Read-only |
+| `0x73` operation `1` | Log ID ranges (which log codes the build has). Read-only |
+| `0x7D` sub-command `1` / `2` / `3` | F3 SSID ranges / build mask / runtime mask. Read-only |
+| `0x81` | Event mask GET. Read-only |
+| `0x51` | Feature query. Read-only |
 
 The `0x1D` and DIAG_SERV rows exist so a host time anchor
 and qdb pull run through a node that already holds the single MD slot. Nothing
 else on subsystem `0x12` is admitted.
 
-**Always refused:** the mask-changing opcodes `0x73` / `0x7D` / `0x60` / `0x82`
-(diagbarf must stay the sole mask arbiter, or the stream every sink records would
-change under it); `0x29` CONTROL (offline / reset); and every other `0x4B`
-subsystem, including FTM (`0x0B`), which can key a transmitter. There is no
-allow-all escape hatch.
+The four mask-query rows exist so a capability survey can run on a unit where
+diagbarf holds the masks. Reading a mask changes nothing a sink receives. They
+are matched on the exact sub-operation, and a request too short to carry one is
+refused. Where an apps-side diag router sits between diagbarf and the modem
+(the on-device sources), the router answers these from its own tables, and the
+runtime and event masks show what diagbarf armed.
+
+**Always refused:** every request that changes a mask (diagbarf must stay the
+sole mask arbiter, or the stream every sink records would change under it):
+`0x73` `SET_MASK` and every `0x73` operation other than `1`, `0x7D`
+sub-commands `4` / `5` and any other than `1`–`3`, the `0x60` event switch, and
+`0x82` event mask SET. Also `0x29` CONTROL (offline / reset), and every other
+`0x4B` subsystem, including FTM (`0x0B`), which can key a transmitter. There is
+no allow-all escape hatch.
+
+The reply to a mask SET never reaches the command client, even a late one:
+`0x73` and `0x7D` replies are routed only when they echo a read sub-operation.
+
+⚠️ `--cmd-allow 0x73` is **not** a read-only recipe. A rule matches the opcode,
+byte 1 and a 16-bit command code; the `0x73` operation is a 32-bit field after
+those, so the rule admits `SET_MASK` too.
 
 `--cmd-listen` needs a source with a path back to the modem, so it is rejected
 with `--source stdin`.

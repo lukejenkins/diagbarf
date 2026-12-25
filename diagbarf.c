@@ -58,8 +58,9 @@
  * DLF lands on the collector host(s). The ONE opt-in exception is
  * --cmd-listen (OFF by default): a separate loopback-default listener
  * whose single client may send EFS2 / NV / read-only identity requests to the
- * modem through a default allow-list (mask config, CONTROL, FTM always
- * refused). Without the flag, behaviour is unchanged.
+ * modem through a default allow-list (mask writes, CONTROL, FTM always
+ * refused; read-only mask queries allowed). Without the flag, behaviour is
+ * unchanged.
  */
 
 #define _GNU_SOURCE
@@ -87,6 +88,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include "diagchar_md.h"
 #include "presets_gnss.h"   /* generated from the diagmunge GNSS preset */
 
@@ -193,6 +195,7 @@ static inline uint32_t get_le32(const uint8_t *p) {
  * These back the per-SSID F3 fallback: SET_ALL_RT_MASKS is a silent no-op on the
  * MDM9250 MPSS (no reply, no F3), so arm_mask() falls back to per-SSID
  * SET_RT_MASK over the ss_ids the build-capability mask reports. */
+#define EXT_MSG_GET_SSID_RANGES  1       /* which ss_id ranges exist (read-only) */
 #define EXT_MSG_GET_BUILD_MASK   2       /* build-time per-SSID capability */
 #define EXT_MSG_GET_RT_MASK      3       /* runtime mask (what F3 is armed to now) */
 #define EXT_MSG_SET_RT_MASK      4       /* per-SSID-range runtime SET */
@@ -213,10 +216,13 @@ static inline uint32_t get_le32(const uint8_t *p) {
 #define DIAG_BAD_PARM_F          0x14
 #define DIAG_BAD_LEN_F           0x15
 #define DIAG_BAD_MODE_F          0x18
+#define DIAG_BAD_SPC_MODE_F      0x42    /* refused: service code not entered */
+#define DIAG_BAD_SEC_MODE_F      0x47    /* refused: security not unlocked */
 #define DIAG_NV_READ_F           0x26
 #define DIAG_NV_WRITE_F          0x27
 #define DIAG_EXT_BUILD_ID_F      0x7C
 #define DIAG_TS_F                0x1D    /* read the modem's ts64 clock */
+#define DIAG_FEATURE_QUERY_F     0x51    /* read the diag feature mask */
 #define DIAG_SUBSYS_CMD_VER_2_F  0x80
 #define DIAG_SUBSYS_EFS2         0x13    /* 0x4B subsystem: EFS2 (standard) */
 #define DIAG_SUBSYS_EFS2_ALT     0x3E    /* 0x4B subsystem: EFS2 (alternate) */
@@ -629,7 +635,24 @@ static int hdlc_decap(const uint8_t *frame, size_t len,
 struct rxbuf {
     uint8_t buf[262144];
     size_t len;
+    /* Frame phase of the source stream: 1 when the last byte read
+     * from the source was a 0x7E delimiter, so the next byte starts a frame;
+     * 0 when mid-frame or when nothing has been read yet. Kept current by
+     * every reader of the source (recv_frame() and the pump). */
+    int at_boundary;
+    /* What the last send_recv() discarded while it waited for its reply:
+     * frames with another opcode, and their decoded bytes. */
+    int discard_frames;
+    long discard_bytes;
 };
+
+/* The phase after reading p[0..n): 0x7E never occurs inside an HDLC frame (it
+ * is escaped to 7D 5E), so the last byte alone decides. An empty read leaves
+ * the phase as it was. Pure. */
+static int stream_at_boundary(int prev, const uint8_t *p, size_t n)
+{
+    return n ? p[n - 1] == 0x7E : prev;
+}
 
 static long now_ms(void)
 {
@@ -733,7 +756,8 @@ static int diagdev_next_frame(const uint8_t *buf, size_t n,
  * hdlc-chardev source, NOT the type-0x20 diagchar framing of the kernel
  * /dev/diag path), so arm_mask()/recv_frame()/hdlc_encap()/fan-out are reused
  * verbatim; --source usbfs is a pure transport shim (USBDEVFS_BULK ioctls in
- * place of read()/write()). Ported from v2xph diag_usb.py + v2x_diag_capture.py.
+ * place of read()/write()). Ported from the project's Python usbfs DIAG
+ * reference tools, diag_usb.py and v2x_diag_capture.py.
  *
  * SAFETY — load-bearing: this RSU carries the project's ONE healthy
  * MDM9150 and is read-only by construction. diagbarf only ever emits 0x73
@@ -894,8 +918,15 @@ static int cmd_rules_parse(const char *spec, struct cmd_rule *rules, int *n)
  *     (the DIAG_SERV qdb pull), and 0x4B/0x12 cmd 0x0222 (the diag_id
  *     binding query) — read-only, and the only way to pull the decode oracle
  *     while diagbarf holds the single MD slot.
- * Refused by construction, and deliberately so: the mask-changing opcodes
- * (0x73 LOG_CONFIG, 0x7D EXT_MSG_CONFIG, 0x60/0x82 event config) — diagbarf is
+ *   - the READ-ONLY mask and capability queries: 0x73 operation 1
+ *     (log ID ranges), 0x7D sub-command 1 / 2 / 3 (SSID ranges, build mask,
+ *     runtime mask), 0x81 (event mask GET) and 0x51 (feature query). They are
+ *     what a capability survey sends, and reading a mask changes nothing a
+ *     sink receives. Matched on the exact sub-operation; a frame too short to
+ *     carry one is refused.
+ * Refused by construction, and deliberately so: every mask-CHANGING request
+ * (0x73 SET_MASK and every other 0x73 operation, 0x7D SET_RT_MASK /
+ * SET_ALL_RT_MASKS, the 0x60 event switch, 0x82 event mask SET) — diagbarf is
  * the sole mask arbiter, or the firehose silently changes under every sink;
  * 0x29 CONTROL (offline/reset); and every other 0x4B subsystem, FTM (0x0B)
  * included — the C-V2X work is RX-only; nothing may key its transmitter. There is
@@ -913,7 +944,18 @@ static int cmd_request_allowed_default(const uint8_t *p, size_t n)
     case DIAG_NV_READ_F:
     case DIAG_NV_WRITE_F:
     case DIAG_TS_F:
+    case DIAG_EVENT_MASK_GET_F:
+    case DIAG_FEATURE_QUERY_F:
         return 1;
+    case DIAG_LOG_CONFIG_F:
+        /* [0x73][3 pad][operation u32 LE]: the range query and nothing else.
+         * The operation is all four bytes; --cmd-allow cannot express it. */
+        return n >= 8 && get_le32(p + 4) == LOG_CFG_RETRIEVE_RANGES;
+    case DIAG_EXT_MSG_CONFIG_F:
+        /* [0x7D][sub_cmd u8]: the three GET forms; 4 and 5 are the SETs */
+        return n >= 2 && (p[1] == EXT_MSG_GET_SSID_RANGES
+                          || p[1] == EXT_MSG_GET_BUILD_MASK
+                          || p[1] == EXT_MSG_GET_RT_MASK);
     case DIAG_SUBSYS_CMD_F:
         /* [0x4B][subsys u8][cmd u16 LE] — a truncated header is malformed */
         if (n < 4)
@@ -1030,11 +1072,59 @@ static int parse_log_spec(const char *spec, char *name_out, size_t namecap,
 
 #ifndef DIAGBARF_FRAMING_TEST
 /* ---- native /dev/diag source: in-process diag_socket_log replacement ----
- * A bridge thread owns the kernel /dev/diag fd (in MEMORY_DEVICE mode) and
- * translates between the kernel's 4-byte-type-prefixed messages and a
+ * Two threads own the kernel /dev/diag fd (in MEMORY_DEVICE mode) and
+ * translate between the kernel's 4-byte-type-prefixed messages and a
  * socketpair carrying a raw-HDLC byte stream. The far end of the socketpair
- * becomes diagbarf's `src`, so arm_mask()/recv_frame()/fan-out are unchanged. */
-struct diagdev_ctx { int diag_fd; int sp_fd; };
+ * becomes diagbarf's `src`, so arm_mask()/recv_frame()/fan-out are unchanged.
+ *   reader: blocks in read(/dev/diag), writes HDLC frames to the socketpair.
+ *   bridge: polls the socketpair, wraps each command, writes it to /dev/diag.
+ * One thread cannot do both: diagchar can report POLLIN and then block
+ * in read(), so a command written while the stream was quiet waited for
+ * inbound data.
+ * The bridge ends on EOF from the caller (main closes src after the stop-time
+ * disarm) or when either side fails. It does not end on g_stop: that would
+ * take the transport away before the disarm runs. */
+struct diagdev_ctx {
+    int diag_fd;
+    int sp_fd;
+    /* Set by the bridge thread before it starts the reader. */
+    atomic_int reader_stop;             /* bridge -> reader: stop */
+    atomic_int reader_done;             /* reader -> bridge: loop left */
+};
+
+/* /dev/diag -> src: forward HDLC frames from USER_SPACE_DATA_TYPE reads.
+ * Started by the bridge thread, so it has the same signal mask: stop signals
+ * blocked, SIGUSR1 deliverable. On any exit it shuts the socketpair down, so
+ * the caller sees EOF (a source death) and the bridge thread wakes. */
+static void *diagdev_reader(void *arg) {
+    struct diagdev_ctx *c = arg;
+    uint8_t rd[262144];                 /* from /dev/diag */
+    while (!atomic_load(&c->reader_stop)) {
+        ssize_t n = read(c->diag_fd, rd, sizeof rd);
+        if (n < 0 && errno == EINTR) continue;   /* SIGUSR1: re-check reader_stop */
+        if (n <= 0) break;
+#ifdef DIAGDEV_DEBUG
+        { static int dbg = 0; if (dbg++ < 12) {
+            uint32_t t0 = 0; if (n >= 4) memcpy(&t0, rd, 4);
+            logmsg("DBG read#%d n=%zd type=%u", dbg, n, t0); } }
+#endif
+        const uint8_t *msgs;
+        int num = diagdev_user_msgs(rd, (size_t)n, &msgs);
+        if (num > 0) {
+            size_t moff = 0, mn = (size_t)n - 8;
+            const uint8_t *fp; size_t fl;
+            int got = 0, berr = 0;
+            while (got < num && diagdev_next_msg(msgs, mn, &moff, &fp, &fl)) {
+                if (write_all(c->sp_fd, fp, fl) < 0) { berr = 1; break; }
+                got++;
+            }
+            if (berr) break;
+        }
+    }
+    shutdown(c->sp_fd, SHUT_RDWR);
+    atomic_store(&c->reader_done, 1);
+    return NULL;
+}
 
 static void *diagdev_bridge(void *arg) {
     struct diagdev_ctx *c = arg;
@@ -1042,7 +1132,8 @@ static void *diagdev_bridge(void *arg) {
         /* Stop signals must land on the MAIN thread. Delivered here
          * instead, SIGTERM only restarted our blocked diagchar read while main
          * slept on in poll(): no disarm, no exit (M2000B). SIGUSR1
-         * stays deliverable: it is the shutdown wake for this thread. */
+         * stays deliverable: it is the shutdown wake for the reader's read()
+         * and for a write() of this thread. */
         sigset_t ss;
         sigemptyset(&ss);
         sigaddset(&ss, SIGTERM);
@@ -1050,77 +1141,72 @@ static void *diagdev_bridge(void *arg) {
         sigaddset(&ss, SIGHUP);
         pthread_sigmask(SIG_BLOCK, &ss, NULL);
     }
-    uint8_t rd[262144];                 /* from /dev/diag */
     uint8_t wr[8192];                   /* accumulate cmd frames from src side */
     size_t wlen = 0;
-    struct pollfd pfd[2] = {
-        { .fd = c->diag_fd, .events = POLLIN, .revents = 0 },
-        { .fd = c->sp_fd,   .events = POLLIN, .revents = 0 },
-    };
+    pthread_t reader;
+    atomic_init(&c->reader_stop, 0);
+    atomic_init(&c->reader_done, 0);
+    if (pthread_create(&reader, NULL, diagdev_reader, c) != 0) {
+        logmsg("diag-dev: pthread_create reader failed");
+        close(c->diag_fd);
+        close(c->sp_fd);
+        free(c);
+        g_diagdev_bridge_done = 1;
+        return NULL;
+    }
+    struct pollfd pfd = { .fd = c->sp_fd, .events = POLLIN, .revents = 0 };
     for (;;) {
-        if (poll(pfd, 2, 1000) < 0) {
-            if (errno == EINTR) { if (g_stop) break; continue; }
+        if (poll(&pfd, 1, -1) < 0) {
+            if (errno == EINTR) continue;
             break;
         }
-        /* /dev/diag -> src: forward HDLC frames from USER_SPACE_DATA_TYPE reads */
-        if (pfd[0].revents & POLLIN) {
-            ssize_t n = read(c->diag_fd, rd, sizeof rd);
-            if (n <= 0) break;
-#ifdef DIAGDEV_DEBUG
-            { static int dbg = 0; if (dbg++ < 12) {
-                uint32_t t0 = 0; if (n >= 4) memcpy(&t0, rd, 4);
-                logmsg("DBG read#%d n=%zd type=%u", dbg, n, t0); } }
-#endif
-            const uint8_t *msgs;
-            int num = diagdev_user_msgs(rd, (size_t)n, &msgs);
-            if (num > 0) {
-                size_t moff = 0, mn = (size_t)n - 8;
-                const uint8_t *fp; size_t fl;
-                int got = 0, berr = 0;
-                while (got < num && diagdev_next_msg(msgs, mn, &moff, &fp, &fl)) {
-                    if (write_all(c->sp_fd, fp, fl) < 0) { berr = 1; break; }
-                    got++;
-                }
-                if (berr) break;
-            }
-        }
         /* src -> /dev/diag: split on 0x7E, wrap each frame with type word */
-        if (pfd[1].revents & POLLIN) {
-            if (wlen >= sizeof wr) wlen = 0;   /* runaway guard */
-            ssize_t n = read(c->sp_fd, wr + wlen, sizeof wr - wlen);
-            if (n <= 0) break;
-            wlen += (size_t)n;
+        if (wlen >= sizeof wr) wlen = 0;   /* runaway guard */
+        ssize_t n = read(c->sp_fd, wr + wlen, sizeof wr - wlen);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;              /* EOF: main closed src, or the reader ended */
+        wlen += (size_t)n;
 #ifdef DIAGDEV_DEBUG
-            { char hx[3*64+1]; size_t k=0; for (size_t i=0;i<wlen && i<64;i++) k+=snprintf(hx+k,sizeof hx-k,"%02x ",wr[i]);
-              logmsg("DBG src->diag: read %zd wlen=%zu hex: %s", n, wlen, hx); }
+        { char hx[3*64+1]; size_t k=0; for (size_t i=0;i<wlen && i<64;i++) k+=snprintf(hx+k,sizeof hx-k,"%02x ",wr[i]);
+          logmsg("DBG src->diag: read %zd wlen=%zu hex: %s", n, wlen, hx); }
 #endif
-            size_t off = 0, flen;
-            int err = 0;
-            int nframes = 0;
-            while (diagdev_next_frame(wr, wlen, &off, &flen)) {
-                uint8_t msg[8192];
-                size_t m = diagdev_wrap_cmd(wr + off - flen, flen, msg, sizeof msg);
-                nframes++;
-                /* diagchar write() is all-or-nothing: it returns the count, or 0
-                 * (accepted/queued), or <0 on error. /dev/diag is NOT a
-                 * partial-write fd, so a single write() is correct — write_all()
-                 * would spin forever on a 0 return. */
-                ssize_t raww = m ? write(c->diag_fd, msg, m) : -1;
+        size_t off = 0, flen;
+        int err = 0;
+        int nframes = 0;
+        while (diagdev_next_frame(wr, wlen, &off, &flen)) {
+            uint8_t msg[8192];
+            size_t m = diagdev_wrap_cmd(wr + off - flen, flen, msg, sizeof msg);
+            nframes++;
+            /* diagchar write() is all-or-nothing: it returns the count, or 0
+             * (accepted/queued), or <0 on error. /dev/diag is NOT a
+             * partial-write fd, so a single write() is correct — write_all()
+             * would spin forever on a 0 return. EINTR is an error here too:
+             * it is how main's teardown breaks a write that blocks. */
+            ssize_t raww = m ? write(c->diag_fd, msg, m) : -1;
 #ifdef DIAGDEV_DEBUG
-                logmsg("DBG diag<-cmd: frame=%zu wrapped=%zu write()=%zd errno=%d op=0x%02x",
-                       flen, m, raww, errno, (wr+off-flen)[0]);
+            logmsg("DBG diag<-cmd: frame=%zu wrapped=%zu write()=%zd errno=%d op=0x%02x",
+                   flen, m, raww, errno, (wr+off-flen)[0]);
 #endif
-                if (raww < 0) { err = 1; break; }
-            }
-#ifdef DIAGDEV_DEBUG
-            if (nframes == 0) logmsg("DBG src->diag: no complete frame yet (wlen=%zu)", wlen);
-#endif
-            if (err) break;
-            memmove(wr, wr + off, wlen - off);
-            wlen -= off;
+            if (raww < 0) { err = 1; break; }
         }
-        if (g_stop) break;
+#ifdef DIAGDEV_DEBUG
+        if (nframes == 0) logmsg("DBG src->diag: no complete frame yet (wlen=%zu)", wlen);
+#endif
+        if (err) break;
+        memmove(wr, wr + off, wlen - off);
+        wlen -= off;
     }
+    /* Stop the reader, then release the fds it uses. shutdown() fails the
+     * reader's write() if it is blocked on a full socketpair; SIGUSR1
+     * interrupts its read(). Repeat the signal: one that lands between the
+     * reader's reader_stop check and its read() is lost. */
+    atomic_store(&c->reader_stop, 1);
+    shutdown(c->sp_fd, SHUT_RDWR);
+    while (!atomic_load(&c->reader_done)) {
+        pthread_kill(reader, SIGUSR1);
+        usleep(20000);
+    }
+    pthread_join(reader, NULL);
     close(c->diag_fd);
     close(c->sp_fd);
     free(c);
@@ -1333,26 +1419,36 @@ static void usbfs_release(int usb_fd)
 }
 
 /* Bridge: usbfs bulk endpoints <-> socketpair byte stream.
- *  IN  (modem -> src): USBDEVFS_BULK on EP 0x85 with a short timeout so g_stop
- *                      is observed promptly, forwarded verbatim to the src side.
+ *  IN  (modem -> src): USBDEVFS_BULK on EP 0x85 with a short timeout, so a
+ *                      command never waits long, forwarded verbatim to src.
  *  OUT (src -> modem): pending socketpair bytes are split into 0x7E-delimited
  *                      HDLC frames; EACH is opcode-gated (usbfs_out_frame_allowed)
  *                      before a single USBDEVFS_BULK on EP 0x03 — a disallowed
  *                      opcode is DROPPED, never shipped (the safety gate).
- * Wakeups match the diag-dev bridge: g_stop each tick, and EOF on the src side
- * (main's close(src) teardown) breaks the loop. */
+ * The bridge ends on EOF from the caller (main closes src after the stop-time
+ * disarm) or when either side fails. It does not end on g_stop: that would
+ * take the transport away before the disarm runs. Teardown needs no
+ * wake signal: a bulk IN returns within 500 ms, a bulk OUT within 3 s, and a
+ * write to src fails once main has closed it. */
 static void *usbfs_bridge(void *arg)
 {
     struct usbfs_ctx *c = arg;
+    {
+        /* Stop signals must land on the main thread, whose poll() they
+         * interrupt (same rule as diagdev_bridge). */
+        sigset_t ss;
+        sigemptyset(&ss);
+        sigaddset(&ss, SIGTERM);
+        sigaddset(&ss, SIGINT);
+        sigaddset(&ss, SIGHUP);
+        pthread_sigmask(SIG_BLOCK, &ss, NULL);
+    }
     uint8_t inbuf[16384];      /* modem -> src */
     uint8_t wr[8192];          /* accumulate command frames from the src side */
     size_t wlen = 0;
     struct pollfd pfd = { .fd = c->sp_fd, .events = POLLIN, .revents = 0 };
 
     for (;;) {
-        if (g_stop)
-            break;
-
         /* src -> modem first, so a just-written command ships with minimal
          * latency instead of waiting out an IN bulk timeout. Non-blocking. */
         int pr = poll(&pfd, 1, 0);
@@ -1395,7 +1491,7 @@ static void *usbfs_bridge(void *arg)
         }
 
         /* modem -> src: a bounded bulk IN read. ETIMEDOUT with no data is the
-         * normal idle case — just loop and re-check g_stop. */
+         * normal idle case — just loop. */
         struct usbfs_bulktransfer in = {
             .ep = USBFS_EP_IN, .len = sizeof inbuf,
             .timeout = 500, .data = inbuf,
@@ -1728,18 +1824,23 @@ static int recv_frame(int src, struct rxbuf *rx, int timeout_ms,
         }
         if (n == 0)
             return -1;      /* EOF */
+        rx->at_boundary = stream_at_boundary(rx->at_boundary, rx->buf + rx->len,
+                                             (size_t)n);
         rx->len += (size_t)n;
     }
 }
 
 /* Send a DIAG command (opcode + payload) and wait for the matching-opcode
  * response. Returns response body length (excluding opcode) into resp, or
- * -1 on timeout/error/BAD_CMD. */
+ * -1 on timeout/error/BAD_CMD. Leaves in rx->discard_frames/discard_bytes what
+ * this call skipped while waiting. */
 static int send_recv(int src, struct rxbuf *rx, uint8_t opcode,
                      const uint8_t *payload, size_t plen,
                      int timeout_ms, uint8_t *resp, size_t respcap)
 {
     uint8_t pkt[2048], enc[4096];
+    rx->discard_frames = 0;
+    rx->discard_bytes = 0;
     if (1 + plen > sizeof pkt)
         return -1;
     pkt[0] = opcode;
@@ -1771,6 +1872,8 @@ static int send_recv(int src, struct rxbuf *rx, uint8_t opcode,
             return -1;
         }
         /* else: unsolicited LOG (0x10) / status frame — discard, keep waiting */
+        rx->discard_frames++;
+        rx->discard_bytes += flen;
     }
 }
 
@@ -1857,6 +1960,11 @@ static void cmd_describe(const uint8_t *p, size_t n, char *out, size_t cap)
     else if (n >= 3 && (p[0] == DIAG_NV_READ_F || p[0] == DIAG_NV_WRITE_F))
         snprintf(out, cap, "op=0x%02X nv_item=%u len=%zu",
                  p[0], (unsigned)(p[1] | (p[2] << 8)), n);
+    else if (n >= 8 && p[0] == DIAG_LOG_CONFIG_F)
+        snprintf(out, cap, "op=0x73 log_op=%u len=%zu",
+                 (unsigned)get_le32(p + 4), n);
+    else if (n >= 2 && p[0] == DIAG_EXT_MSG_CONFIG_F)
+        snprintf(out, cap, "op=0x7D sub=%u len=%zu", (unsigned)p[1], n);
     else if (n >= 1)
         snprintf(out, cap, "op=0x%02X len=%zu", p[0], n);
     else
@@ -1965,12 +2073,23 @@ struct cmd_router {
     uint8_t buf[CMD_ROUTE_CAP];                 /* raw (escaped) routed frame */
 };
 
-/* Start resynchronized: the first bytes seen may be mid-frame (a new source,
- * or a client connecting mid-stream), so drop through the first 0x7E. */
+/* Attach the router to the source stream at its current frame phase.
+ * Between frames (at_boundary) the next byte is a frame's first, so the very
+ * next frame is classified: that is the reply to a client's first request.
+ * Mid-frame, or with the phase unknown, drop through the first 0x7E: a frame
+ * that began before the client connected is not its reply, and its tail must
+ * never be routed as one. */
+static void cmd_router_attach(struct cmd_router *r, int at_boundary)
+{
+    r->state = at_boundary ? CMD_RT_START : CMD_RT_SKIP;
+    r->len = 0;
+}
+
+/* The unknown-phase attach: a source that has delivered nothing yet may begin
+ * mid-frame. */
 static void cmd_router_reset(struct cmd_router *r)
 {
-    r->state = CMD_RT_SKIP;
-    r->len = 0;
+    cmd_router_attach(r, 0);
 }
 
 static int cmd_response_routable(uint8_t op)
@@ -1990,12 +2109,18 @@ static int cmd_response_routable(uint8_t op)
     case DIAG_NV_READ_F:
     case DIAG_NV_WRITE_F:
     case DIAG_TS_F:
+    case DIAG_LOG_CONFIG_F:         /* replies to the read-only mask queries  */
+    case DIAG_EXT_MSG_CONFIG_F:     /*; 0x73 / 0x7D are then narrowed */
+    case DIAG_EVENT_MASK_GET_F:     /* to the read sub-operations by          */
+    case DIAG_FEATURE_QUERY_F:      /* cmd_reply_body_routable()              */
     case DIAG_SUBSYS_CMD_F:
     case DIAG_SUBSYS_CMD_VER_2_F:
     case DIAG_BAD_CMD_F:
     case DIAG_BAD_PARM_F:
     case DIAG_BAD_LEN_F:
     case DIAG_BAD_MODE_F:
+    case DIAG_BAD_SPC_MODE_F:       /* a protected NV item answers with these, */
+    case DIAG_BAD_SEC_MODE_F:       /* not with the request opcode     */
         return 1;
     default:
         break;
@@ -2031,6 +2156,46 @@ static int cmd_router_emit(struct cmd_router *r, int client, struct cmd_stats *s
 }
 
 /* Feed a chunk of the raw source stream. Returns 0, or -1 if the client broke. */
+/* The second half of the reply filter: given one whole RAW routed
+ * frame (escaped, CRC and 0x7E included), is its BODY one a command client may
+ * see? cmd_response_routable() admits 0x73 and 0x7D by opcode; this narrows
+ * them to the replies of the read-only queries the request policy admits:
+ * a 0x73 whose echoed operation is RETRIEVE_RANGES, a 0x7D whose sub-command
+ * is one of the three GETs. So the reply to a mask SET — which only diagbarf
+ * itself can have sent — never reaches a client, even when it arrives late,
+ * after diagbarf stopped waiting for it. A frame too short to carry the field
+ * is not routed. Every other opcode passes. Pure. */
+static int cmd_reply_body_routable(const uint8_t *raw, size_t len)
+{
+    uint8_t dec[10];
+    size_t n = 0, i = 0;
+    int ended = 0;
+    while (i < len && n < sizeof dec) {
+        uint8_t b = raw[i++];
+        if (b == 0x7E) {
+            ended = 1;
+            break;
+        }
+        if (b == 0x7D) {
+            if (i >= len || raw[i] == 0x7E)
+                return 0;                       /* dangling escape: malformed */
+            b = raw[i++] ^ 0x20;
+        }
+        dec[n++] = b;
+    }
+    if (n < 1)
+        return 0;
+    if (dec[0] != DIAG_LOG_CONFIG_F && dec[0] != DIAG_EXT_MSG_CONFIG_F)
+        return 1;
+    if (ended)                                  /* the last two are the CRC */
+        n = n >= 2 ? n - 2 : 0;
+    if (dec[0] == DIAG_LOG_CONFIG_F)
+        return n >= 8 && get_le32(dec + 4) == LOG_CFG_RETRIEVE_RANGES;
+    return n >= 2 && (dec[1] == EXT_MSG_GET_SSID_RANGES
+                      || dec[1] == EXT_MSG_GET_BUILD_MASK
+                      || dec[1] == EXT_MSG_GET_RT_MASK);
+}
+
 static int cmd_router_feed(struct cmd_router *r, const uint8_t *data, size_t n,
                            int client, struct cmd_stats *st)
 {
@@ -2085,7 +2250,8 @@ static int cmd_router_feed(struct cmd_router *r, const uint8_t *data, size_t n,
             r->len += take;
             i += take;
             if (d) {
-                int rc = cmd_router_emit(r, client, st);
+                int rc = cmd_reply_body_routable(r->buf, r->len)
+                             ? cmd_router_emit(r, client, st) : 0;
                 r->state = CMD_RT_START;
                 r->len = 0;
                 if (rc < 0)
@@ -2744,7 +2910,11 @@ static int arm_mask(int src, struct rxbuf *rx, int ext_msg_f3, int qsh_trace,
                            resp, sizeof resp);
         free(p);
         if (sr < 0) {
-            logmsg("mask: SET_MASK log_type=%u failed/timeout (non-fatal)", lt);
+            /* The counts tell a silent source (0 frames: nothing arrived
+             * at all) from a busy one (the reply may be buried). */
+            logmsg("mask: SET_MASK log_type=%u failed/timeout (non-fatal); "
+                   "discarded %d frames, %ld B while waiting", lt,
+                   rx->discard_frames, rx->discard_bytes);
             continue;
         }
         groups++;
@@ -3667,9 +3837,12 @@ static void usage(const char *argv0)
 "                             are forwarded to the modem, and receives ONLY the\n"
 "                             replies (not the firehose). A bare PORT binds\n"
 "                             127.0.0.1 (reach it over ssh -L). Allow-list: EFS2\n"
-"                             0x4B/0x13 + 0x4B/0x3E, NV read/write 0x26/0x27, and\n"
-"                             0x00/0x0C/0x7C; everything else (mask config 0x73/\n"
-"                             0x7D/0x60/0x82, CONTROL 0x29, FTM, ...) is refused.\n"
+"                             0x4B/0x13 + 0x4B/0x3E, NV read/write 0x26/0x27,\n"
+"                             0x00/0x0C/0x7C, the 0x1D clock read, the DIAG_SERV\n"
+"                             file reads, and the READ-ONLY mask queries (0x73\n"
+"                             operation 1, 0x7D sub-command 1/2/3, 0x81, 0x51).\n"
+"                             Everything else is refused: every mask WRITE (0x73\n"
+"                             SET_MASK, 0x7D SET, 0x60, 0x82), CONTROL 0x29, FTM.\n"
 "                             One log line per request. Not with --source stdin.\n"
 "  --cmd-allow OP[/SUB[/CMD]][,...]\n"
 "                             With --cmd-listen: EXTEND the allow-list with these\n"
@@ -3677,6 +3850,9 @@ static void usage(const char *argv0)
 "                             --cmd-allow 0x9f,0x01,0x4b/0x12/0x218,0x4b/0x12/0x833).\n"
 "                             OP/SUB match p[0]/p[1]; CMD a u16-LE cmd code. Hex or\n"
 "                             decimal. Replies to these opcodes also route back.\n"
+"                             A rule cannot name a 0x73 operation, so --cmd-allow\n"
+"                             0x73 lets a client SET the log mask. Do not use it\n"
+"                             to read: the range query is allowed by default.\n"
 "                             SAFETY: no un-overridable floor — allowing a state-\n"
 "                             changing opcode (e.g. 0x29) is your explicit choice,\n"
 "                             and every rule is logged at startup.\n"
@@ -4174,8 +4350,9 @@ int main(int argc, char **argv)
         char ip[80];
         sa_ntop(&cfg.cmd_listen_addr, ip, sizeof ip);
         logmsg("cmd-listen: DIAG command passthrough ON at %s (one client; "
-               "allow-list: EFS2 0x4B/0x13+0x3E, NV 0x26/0x27, 0x00/0x0C/0x7C; "
-               "all else refused)", ip);
+               "allow-list: EFS2 0x4B/0x13+0x3E, NV 0x26/0x27, 0x00/0x0C/0x7C, "
+               "0x1D, DIAG_SERV file reads, read-only mask queries; mask writes "
+               "and all else refused)", ip);
         /* Audit trail: print every operator-supplied extra rule so the widened
          * (or narrowed) policy is visible in the journal, not just in argv. */
         for (int r = 0; r < g_n_cmd_allow_extra; r++) {
@@ -4307,6 +4484,7 @@ int main(int argc, char **argv)
          * one-way pipe has no back-channel to arm over. */
         struct rxbuf rx;
         rx.len = 0;
+        rx.at_boundary = 0;             /* a new source: phase unknown */
         if (source_should_arm(cfg.source) && cfg.mask_mode == MASK_NONE) {
             logmsg("--mask none: not arming; fanning out whatever the mask owner armed");
         } else if (source_should_arm(cfg.source)) {
@@ -4341,7 +4519,9 @@ int main(int argc, char **argv)
         /* ---------------- Fan-out pump ---------------- */
         uint8_t chunk[READ_CHUNK];
         int src_alive = 1;
-        cmd_router_reset(&cmd_rt);      /* a new source may begin mid-frame */
+        /* The arming handshake read whole frames off this source; a command
+         * client already connected resumes at the phase it left. */
+        cmd_router_attach(&cmd_rt, rx.at_boundary);
         /* LOG-liveness: only a daemon that armed the full mask watches. */
         int rearm_on = cfg.rearm_idle_s > 0 && source_should_arm(cfg.source)
                        && cfg.mask_mode == MASK_MAX;
@@ -4376,7 +4556,7 @@ int main(int argc, char **argv)
                 rx.len = 0;
                 loglive_reset(&loglive);
                 last_arm_ms = now_ms();
-                cmd_router_reset(&cmd_rt);
+                cmd_router_attach(&cmd_rt, rx.at_boundary);
             }
             struct pollfd pfds[4 + MAX_CLIENTS];
             int np = 0;
@@ -4506,7 +4686,9 @@ int main(int argc, char **argv)
                         setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
                         cmd_client = c;
                         cmd_rx_reset(&cmd_rx);
-                        cmd_router_reset(&cmd_rt);
+                        /* The source bytes read so far were not routed to
+                         * anyone; start at the phase they left. */
+                        cmd_router_attach(&cmd_rt, rx.at_boundary);
                         memset(&cmd_st, 0, sizeof cmd_st);
                         logmsg("cmd-listen: command client connected");
                     }
@@ -4553,6 +4735,8 @@ int main(int argc, char **argv)
                     fo.nclients = nclients;
                     fanout_chunk(&fo, chunk, (size_t)n, 0);
                     nclients = compact_clients(clients, subs, nclients);
+                    rx.at_boundary = stream_at_boundary(rx.at_boundary, chunk,
+                                                        (size_t)n);
                     if (rearm_on && chunk_has_log_start(&loglive, chunk, (size_t)n))
                         last_log_ms = now_ms();
                     /* Command client: reply-class frames only. The
@@ -4594,7 +4778,9 @@ int main(int argc, char **argv)
                                          * reverts the /dev/diag MD session on
                                          * its side before exiting */
             if (bridge_tid && using_diag_dev) {
-                /* repeat: a wake landing between poll() and read() is lost */
+                /* The bridge sees the EOF and stops its reader itself. This
+                 * wake is for a bridge blocked in write() to /dev/diag;
+                 * repeat it until the bridge is done. */
                 while (!g_diagdev_bridge_done) {
                     pthread_kill(bridge_tid, SIGUSR1);
                     usleep(200000);

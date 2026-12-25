@@ -12,11 +12,13 @@
  *
  * What these pin (all hardware-free: pure functions + socketpairs):
  *   - the request policy: EFS2 (0x4B/0x13, 0x4B/0x3E), NV read/write, and
- *     read-only identity/status are allowed; mask-changing opcodes, CONTROL,
- *     FTM and every other subsystem are refused;
+ *     read-only identity/status are allowed, and so are the read-only mask
+ *     queries, by exact sub-operation; every mask write, CONTROL, FTM and
+ *     every other subsystem are refused;
  *   - client-frame reassembly across split reads, CRC reject, oversize reject,
  *     and canonical re-encode (the modem gets exactly the bytes we checked);
- *   - response routing: only reply-class frames reach the command client;
+ *   - response routing: only reply-class frames reach the command client,
+ *     and never the reply to a mask SET;
  *   - no interleaving: a half-received client frame never reaches the wire
  *     while diagbarf's own send_recv() exchange is in flight;
  *   - the usbfs wire gate is UNCHANGED with the flag off and widened only to
@@ -33,6 +35,8 @@
 #include "../diagbarf.c"
 
 /* ---- helpers ------------------------------------------------------------ */
+
+static void reset_cmd_rules(void);     /* defined with the rule tests below */
 
 /* HDLC-encode a request exactly as a client (qrtr_diag_efs2_walk.py) does:
  * payload || CRC-16 LE, escaped, 0x7E-terminated. hdlc_encap IS that. */
@@ -91,13 +95,110 @@ static void test_policy_allows_nv_and_readonly_identity(void)
 
 static void test_policy_refuses_mask_changing_opcodes(void)
 {
-    /* diagbarf must stay the sole mask arbiter, or the firehose silently changes. */
+    /* diagbarf must stay the sole mask arbiter, or the firehose silently changes.
+     * An all-zero body is 0x73 op 0 (disable logging) and 0x7D sub 0. */
     const uint8_t ops[] = { 0x73, 0x7D, 0x60, 0x82 };
     for (size_t i = 0; i < sizeof ops; i++) {
         uint8_t p[8] = { ops[i], 0, 0, 0, 0, 0, 0, 0 };
         assert(cmd_request_allowed(p, sizeof p) == 0);
     }
     printf("ok policy_refuses_mask_changing_opcodes\n");
+}
+
+/* The read-only mask and capability queries are allowed by default:
+ * a capability survey must be able to run while diagbarf holds the masks.
+ * These are the exact requests a capability enumerator sends. */
+static void test_policy_allows_readonly_mask_queries(void)
+{
+    const uint8_t log_ranges[] = { 0x73, 0, 0, 0, 1, 0, 0, 0 };
+    const uint8_t ssid_ranges[] = { 0x7D, 0x01 };
+    const uint8_t build_mask[]  = { 0x7D, 0x02, 0x00, 0x00, 0x78, 0x00 };
+    const uint8_t rt_mask[]     = { 0x7D, 0x03, 0x00, 0x00, 0x78, 0x00 };
+    const uint8_t event_get[]   = { 0x81, 0x00, 0x00, 0x00 };
+    const uint8_t feature[]     = { 0x51 };
+    assert(cmd_request_allowed(log_ranges, sizeof log_ranges) == 1);
+    assert(cmd_request_allowed(ssid_ranges, sizeof ssid_ranges) == 1);
+    assert(cmd_request_allowed(build_mask, sizeof build_mask) == 1);
+    assert(cmd_request_allowed(rt_mask, sizeof rt_mask) == 1);
+    assert(cmd_request_allowed(event_get, sizeof event_get) == 1);
+    assert(cmd_request_allowed(feature, sizeof feature) == 1);
+    printf("ok policy_allows_readonly_mask_queries\n");
+}
+
+/* ...and ONLY those sub-operations. Every other 0x73 operation and 0x7D
+ * sub-command is refused, written or not: 0x73 op 2 / 4 are untested reads and
+ * stay closed rather than guessed. A frame too short to carry its
+ * sub-operation is refused, never read as "operation 0" or padded. */
+static void test_policy_refuses_every_mask_write_subcommand(void)
+{
+    for (unsigned op = 0; op < 16; op++) {
+        uint8_t p[12] = { 0x73, 0, 0, 0, (uint8_t)op, 0, 0, 0, 0, 0, 0, 0 };
+        assert(cmd_request_allowed(p, sizeof p) == (op == 1));
+    }
+    /* the operation is the whole u32, not its low byte */
+    const uint8_t hi1[] = { 0x73, 0, 0, 0, 1, 1, 0, 0 };
+    const uint8_t hi3[] = { 0x73, 0, 0, 0, 1, 0, 0, 0x80 };
+    assert(cmd_request_allowed(hi1, sizeof hi1) == 0);
+    assert(cmd_request_allowed(hi3, sizeof hi3) == 0);
+    /* a truncated 0x73: op 1 is only op 1 when all four bytes are there */
+    const uint8_t full[] = { 0x73, 0, 0, 0, 1, 0, 0, 0 };
+    for (size_t n = 1; n < sizeof full; n++)
+        assert(cmd_request_allowed(full, n) == 0);
+    /* SET_MASK exactly as diagbarf itself sends it */
+    const uint8_t setmask[] = { 0x73, 0, 0, 0, 3, 0, 0, 0, 0x0B, 0, 0, 0,
+                                0x10, 0, 0, 0, 0xFF, 0xFF };
+    assert(cmd_request_allowed(setmask, sizeof setmask) == 0);
+
+    for (unsigned sub = 0; sub < 256; sub++) {
+        uint8_t p[9] = { 0x7D, (uint8_t)sub, 0, 0, 0x78, 0, 0xFF, 0xFF, 0xFF };
+        assert(cmd_request_allowed(p, sizeof p) == (sub >= 1 && sub <= 3));
+    }
+    const uint8_t bare7d[] = { 0x7D };
+    assert(cmd_request_allowed(bare7d, sizeof bare7d) == 0);
+    /* SET_ALL_RT_MASKS and per-range SET exactly as diagbarf sends them */
+    const uint8_t setall[] = { 0x7D, 5, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF };
+    const uint8_t setrt[]  = { 0x7D, 4, 0, 0, 0x78, 0, 0, 0, 0x1F, 0, 0, 0 };
+    assert(cmd_request_allowed(setall, sizeof setall) == 0);
+    assert(cmd_request_allowed(setrt, sizeof setrt) == 0);
+
+    /* the event switch and the event mask SET stay closed; only GET opened */
+    const uint8_t ev_on[]  = { 0x60, 0x01 };
+    const uint8_t ev_set[] = { 0x82, 0, 0, 0, 0x10, 0, 0xFF, 0xFF };
+    assert(cmd_request_allowed(ev_on, sizeof ev_on) == 0);
+    assert(cmd_request_allowed(ev_set, sizeof ev_set) == 0);
+    printf("ok policy_refuses_every_mask_write_subcommand\n");
+}
+
+/* The usbfs wire gate is the second lock on a USB-attached modem. With the
+ * passthrough on it must pass the read-only queries and nothing new that
+ * writes. (0x73 / 0x7D of any kind already pass it: diagbarf's own arming
+ * goes out through the same gate. The request policy above is what keeps a
+ * CLIENT's mask write from ever reaching it.) */
+static void test_usbfs_gate_passes_the_readonly_queries(void)
+{
+    crc16_init();
+    const uint8_t event_get[] = { 0x81, 0x00, 0x00, 0x00 };
+    const uint8_t feature[]   = { 0x51 };
+    const uint8_t ev_set[]    = { 0x82, 0, 0, 0, 0x10, 0, 0xFF, 0xFF };
+    const uint8_t ev_on[]     = { 0x60, 0x01 };
+    uint8_t f[64]; size_t n;
+    int saved = g_cmd_passthrough;
+    g_cmd_passthrough = 0;
+    n = enc(event_get, sizeof event_get, f, sizeof f);
+    assert(usbfs_out_frame_allowed(f, n) == 0);
+    n = enc(feature, sizeof feature, f, sizeof f);
+    assert(usbfs_out_frame_allowed(f, n) == 0);
+    g_cmd_passthrough = 1;
+    n = enc(event_get, sizeof event_get, f, sizeof f);
+    assert(usbfs_out_frame_allowed(f, n) == 1);
+    n = enc(feature, sizeof feature, f, sizeof f);
+    assert(usbfs_out_frame_allowed(f, n) == 1);
+    n = enc(ev_set, sizeof ev_set, f, sizeof f);
+    assert(usbfs_out_frame_allowed(f, n) == 0);
+    n = enc(ev_on, sizeof ev_on, f, sizeof f);
+    assert(usbfs_out_frame_allowed(f, n) == 0);
+    g_cmd_passthrough = saved;
+    printf("ok usbfs_gate_passes_the_readonly_queries\n");
 }
 
 static void test_policy_refuses_control_ftm_and_other_subsystems(void)
@@ -400,6 +501,169 @@ static void test_router_routes_only_responses(void)
     printf("ok router_routes_only_responses\n");
 }
 
+/* Replies to the read-only mask queries reach the command client.
+ * A 0x7D reply starts with the HDLC escape byte, so its opcode arrives on the
+ * wire as the pair 7D 5D: the router must unescape before it classifies. The
+ * event REPORT (0x60) and the log stream stay off the command socket. */
+static void test_router_routes_readonly_mask_query_replies(void)
+{
+    crc16_init();
+    int sv[2]; pair(sv);
+    static struct cmd_router rt; cmd_router_attach(&rt, 1);
+    struct cmd_stats st; memset(&st, 0, sizeof st);
+    const uint8_t logcfg[] = { 0x73, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0x0F };
+    const uint8_t msgcfg[] = { 0x7D, 0x01, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00 };
+    const uint8_t evget[]  = { 0x81, 0x00, 0x00, 0x00, 0x10, 0x00, 0xFF, 0xFF };
+    const uint8_t feat[]   = { 0x51, 0x02, 0x00, 0x0F, 0x7E };   /* 0x7E in body */
+    const uint8_t logf[]   = { 0x10, 0x00, 0x12, 0x00, 0x12, 0x00, 0xD9, 0xB2 };
+    const uint8_t evt[]    = { 0x60, 0x05, 0x00 };
+    const uint8_t evset[]  = { 0x82, 0x00, 0x00, 0x00 };
+    /* replies to mask SETs: only diagbarf itself can have sent those requests,
+     * so a late one must never be handed to a client as its answer */
+    const uint8_t setmask[] = { 0x73, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0 };
+    const uint8_t logoff[]  = { 0x73, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const uint8_t setrt[]   = { 0x7D, 0x04, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00 };
+    const uint8_t setall[]  = { 0x7D, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00 };
+    const uint8_t runt73[]  = { 0x73, 0, 0, 0, 1, 0 };   /* no whole operation */
+    const uint8_t runt7d[]  = { 0x7D };
+    uint8_t stream[512], want[512];
+    size_t s = 0, w = 0, k;
+    s += enc(logf, sizeof logf, stream + s, sizeof stream - s);
+    s += enc(setmask, sizeof setmask, stream + s, sizeof stream - s);
+    s += enc(setall, sizeof setall, stream + s, sizeof stream - s);
+    s += enc(runt73, sizeof runt73, stream + s, sizeof stream - s);
+    k = enc(logcfg, sizeof logcfg, stream + s, sizeof stream - s);
+    memcpy(want + w, stream + s, k); w += k; s += k;
+    k = enc(msgcfg, sizeof msgcfg, stream + s, sizeof stream - s);
+    assert(stream[s] == 0x7D && stream[s + 1] == 0x5D);      /* escaped opcode */
+    memcpy(want + w, stream + s, k); w += k; s += k;
+    s += enc(evt, sizeof evt, stream + s, sizeof stream - s);
+    k = enc(evget, sizeof evget, stream + s, sizeof stream - s);
+    memcpy(want + w, stream + s, k); w += k; s += k;
+    s += enc(evset, sizeof evset, stream + s, sizeof stream - s);
+    s += enc(logoff, sizeof logoff, stream + s, sizeof stream - s);
+    s += enc(setrt, sizeof setrt, stream + s, sizeof stream - s);
+    s += enc(runt7d, sizeof runt7d, stream + s, sizeof stream - s);
+    k = enc(feat, sizeof feat, stream + s, sizeof stream - s);
+    memcpy(want + w, stream + s, k); w += k; s += k;
+
+    /* one byte at a time: the escaped opcode is split across two feeds */
+    for (size_t i = 0; i < s; i++)
+        assert(cmd_router_feed(&rt, stream + i, 1, sv[0], &st) == 0);
+    uint8_t got[512];
+    size_t g = drain(sv[1], got, sizeof got);
+    assert(g == w && memcmp(got, want, w) == 0);
+    assert(st.routed == 4);
+    close(sv[0]); close(sv[1]);
+    printf("ok router_routes_readonly_mask_query_replies\n");
+}
+
+/* An operator who wants the old closed behaviour gets it with --cmd-block:
+ * the request is refused and its reply is not routed either. */
+/* The body filter alone, on raw frames: every 0x73 operation but 1 and every
+ * 0x7D sub-command but 1..3 is kept off the command socket, a runt is, and a
+ * frame of any other opcode is left to the opcode filter. */
+static void test_reply_body_filter_is_exact(void)
+{
+    crc16_init();
+    uint8_t f[64]; size_t n;
+    for (unsigned op = 0; op < 8; op++) {
+        const uint8_t r[] = { 0x73, 0, 0, 0, (uint8_t)op, 0, 0, 0, 0, 0, 0, 0 };
+        n = enc(r, sizeof r, f, sizeof f);
+        assert(cmd_reply_body_routable(f, n) == (op == 1));
+    }
+    const uint8_t hi[] = { 0x73, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0 };
+    n = enc(hi, sizeof hi, f, sizeof f);
+    assert(cmd_reply_body_routable(f, n) == 0);
+    for (unsigned sub = 0; sub < 256; sub++) {
+        const uint8_t r[] = { 0x7D, (uint8_t)sub, 0, 0, 0x78, 0, 0, 0 };
+        n = enc(r, sizeof r, f, sizeof f);
+        assert(cmd_reply_body_routable(f, n) == (sub >= 1 && sub <= 3));
+    }
+    /* 8 payload bytes are needed; with 6 the CRC must not be read as the op */
+    const uint8_t r6[] = { 0x73, 0, 0, 0, 1, 0 };
+    n = enc(r6, sizeof r6, f, sizeof f);
+    assert(cmd_reply_body_routable(f, n) == 0);
+    const uint8_t r8[] = { 0x73, 0, 0, 0, 1, 0, 0, 0 };
+    n = enc(r8, sizeof r8, f, sizeof f);
+    assert(cmd_reply_body_routable(f, n) == 1);
+    const uint8_t r1[] = { 0x7D };
+    n = enc(r1, sizeof r1, f, sizeof f);
+    assert(cmd_reply_body_routable(f, n) == 0);
+    const uint8_t r2[] = { 0x7D, 0x02 };
+    n = enc(r2, sizeof r2, f, sizeof f);
+    assert(cmd_reply_body_routable(f, n) == 1);
+    const uint8_t nv[] = { 0x26, 0x0A, 0x00 };
+    n = enc(nv, sizeof nv, f, sizeof f);
+    assert(cmd_reply_body_routable(f, n) == 1);
+    /* The two bytes before the 0x7E are the CRC, never payload. Hand-built
+     * frames whose CRC position holds exactly what would pass as the field:
+     * six payload bytes + "CRC" 00 00 is not a whole operation 1, and a bare
+     * 0x7D + "CRC" 02 00 is not sub-command 2. */
+    const uint8_t crc_as_op[]  = { 0x73, 0, 0, 0, 1, 0, 0x00, 0x00, 0x7E };
+    const uint8_t crc_as_sub[] = { 0x7D, 0x5D, 0x02, 0x00, 0x7E };
+    assert(cmd_reply_body_routable(crc_as_op, sizeof crc_as_op) == 0);
+    assert(cmd_reply_body_routable(crc_as_sub, sizeof crc_as_sub) == 0);
+    const uint8_t dangling[] = { 0x7D, 0x7E };
+    assert(cmd_reply_body_routable(dangling, sizeof dangling) == 0);
+    assert(cmd_reply_body_routable(dangling, 0) == 0);
+    printf("ok reply_body_filter_is_exact\n");
+}
+
+static void test_cmd_block_closes_the_readonly_mask_queries(void)
+{
+    reset_cmd_rules();
+    const uint8_t log_ranges[] = { 0x73, 0, 0, 0, 1, 0, 0, 0 };
+    const uint8_t ssid_ranges[] = { 0x7D, 0x01 };
+    assert(cmd_request_allowed(log_ranges, sizeof log_ranges) == 1);
+    assert(cmd_response_routable(0x73) == 1 && cmd_response_routable(0x7D) == 1);
+    assert(cmd_response_routable(0x81) == 1 && cmd_response_routable(0x51) == 1);
+    assert(cmd_response_routable(0x60) == 0 && cmd_response_routable(0x82) == 0);
+    assert(cmd_rules_parse("0x73,0x7d,0x81,0x51", g_cmd_block, &g_n_cmd_block) == 0);
+    assert(cmd_request_allowed(log_ranges, sizeof log_ranges) == 0);
+    assert(cmd_request_allowed(ssid_ranges, sizeof ssid_ranges) == 0);
+    assert(cmd_response_routable(0x73) == 0 && cmd_response_routable(0x7D) == 0);
+    assert(cmd_response_routable(0x81) == 0 && cmd_response_routable(0x51) == 0);
+    reset_cmd_rules();
+    printf("ok cmd_block_closes_the_readonly_mask_queries\n");
+}
+
+/* --cmd-allow cannot be the way to reach the log-range query: its rule shape
+ * tests byte 1 and the u16 at bytes 2..3, and the 0x73 operation is the u32 at
+ * bytes 4..7. Pinned so nobody documents `--cmd-allow 0x73` as a read-only
+ * recipe: it opens SET_MASK. */
+static void test_cmd_allow_0x73_would_open_mask_writes(void)
+{
+    reset_cmd_rules();
+    const uint8_t setmask[] = { 0x73, 0, 0, 0, 3, 0, 0, 0, 0x0B, 0, 0, 0 };
+    assert(cmd_request_allowed(setmask, sizeof setmask) == 0);
+    assert(cmd_rules_parse("0x73", g_cmd_allow_extra, &g_n_cmd_allow_extra) == 0);
+    assert(cmd_request_allowed(setmask, sizeof setmask) == 1);
+    reset_cmd_rules();
+    assert(cmd_request_allowed(setmask, sizeof setmask) == 0);
+    printf("ok cmd_allow_0x73_would_open_mask_writes\n");
+}
+
+/* The audit line names the sub-operation, so a refused mask write and an
+ * allowed range query are told apart in syslog. */
+static void test_describe_names_the_mask_suboperation(void)
+{
+    char d[96];
+    const uint8_t log_ranges[] = { 0x73, 0, 0, 0, 1, 0, 0, 0 };
+    const uint8_t setmask[] = { 0x73, 0, 0, 0, 3, 0, 0, 0, 0x0B, 0, 0, 0 };
+    const uint8_t shortlog[] = { 0x73, 0, 0 };
+    const uint8_t setall[] = { 0x7D, 5, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF };
+    cmd_describe(log_ranges, sizeof log_ranges, d, sizeof d);
+    assert(strcmp(d, "op=0x73 log_op=1 len=8") == 0);
+    cmd_describe(setmask, sizeof setmask, d, sizeof d);
+    assert(strcmp(d, "op=0x73 log_op=3 len=12") == 0);
+    cmd_describe(shortlog, sizeof shortlog, d, sizeof d);
+    assert(strcmp(d, "op=0x73 len=3") == 0);
+    cmd_describe(setall, sizeof setall, d, sizeof d);
+    assert(strcmp(d, "op=0x7D sub=5 len=8") == 0);
+    printf("ok describe_names_the_mask_suboperation\n");
+}
+
 static void test_router_routes_ts_and_diag_serv_replies(void)
 {
     crc16_init();
@@ -656,6 +920,148 @@ static void test_empty_rules_are_identical_to_default(void)
     printf("ok empty_rules_are_identical_to_default\n");
 }
 
+/* ---- frame phase at attach: the first reply after connect -------- */
+
+/* The stream phase is decided by the last byte read: 0x7E never occurs inside
+ * an HDLC frame (it is escaped to 7D 5E), so a stream that last delivered a
+ * 0x7E is between frames. An empty read changes nothing. */
+static void test_stream_phase_follows_the_last_byte(void)
+{
+    const uint8_t whole[] = { 0x1D, 0x01, 0x02, 0x7E };
+    const uint8_t part[]  = { 0x7E, 0x1D, 0x01 };
+    const uint8_t esc[]   = { 0x1D, 0x7D, 0x5E };       /* an ESCAPED 0x7E */
+    assert(stream_at_boundary(0, whole, sizeof whole) == 1);
+    assert(stream_at_boundary(1, part, sizeof part) == 0);
+    assert(stream_at_boundary(1, esc, sizeof esc) == 0);
+    assert(stream_at_boundary(1, whole, 0) == 1);        /* empty: unchanged */
+    assert(stream_at_boundary(0, whole, 0) == 0);
+    printf("ok stream_phase_follows_the_last_byte\n");
+}
+
+/* recv_frame() is the reader during the arming handshake; the pump inherits the
+ * phase it leaves behind. */
+static void test_recv_frame_records_the_stream_phase(void)
+{
+    crc16_init();
+    int sv[2]; pair(sv);
+    static struct rxbuf rx; rx.len = 0; rx.at_boundary = 0;
+    const uint8_t ts[] = { 0x1D, 1, 2, 3, 4, 5, 6, 7, 8 };
+    uint8_t f[64], out[64];
+    size_t n = enc(ts, sizeof ts, f, sizeof f);
+
+    assert(recv_frame(sv[0], &rx, 30, out, sizeof out) == 0);   /* nothing read */
+    assert(rx.at_boundary == 0);                                /* still unknown */
+
+    assert(write(sv[1], f, n) == (ssize_t)n);
+    assert(recv_frame(sv[0], &rx, 500, out, sizeof out) == (int)sizeof ts);
+    assert(rx.len == 0 && rx.at_boundary == 1);                 /* whole frames only */
+
+    const uint8_t head[] = { 0x10, 0x00, 0x12 };                /* next frame begins */
+    assert(write(sv[1], f, n) == (ssize_t)n);
+    assert(write(sv[1], head, sizeof head) == (ssize_t)sizeof head);
+    usleep(20000);                                              /* one read gets both */
+    assert(recv_frame(sv[0], &rx, 500, out, sizeof out) == (int)sizeof ts);
+    assert(rx.len == sizeof head && rx.at_boundary == 0);       /* mid-frame */
+    close(sv[0]); close(sv[1]);
+    printf("ok recv_frame_records_the_stream_phase\n");
+}
+
+/* A command client that connects while the stream is BETWEEN frames must get
+ * the very next reply frame: it is the answer to its first request. */
+static void test_router_attached_at_boundary_routes_the_first_frame(void)
+{
+    crc16_init();
+    int sv[2]; pair(sv);
+    static struct cmd_router rt; cmd_router_attach(&rt, 1);
+    struct cmd_stats st; memset(&st, 0, sizeof st);
+    const uint8_t ts[] = { 0x1D, 1, 2, 3, 4, 5, 6, 7, 8 };
+    uint8_t f[64], got[64];
+    size_t n = enc(ts, sizeof ts, f, sizeof f);
+    assert(cmd_router_feed(&rt, f, n, sv[0], &st) == 0);
+    size_t g = drain(sv[1], got, sizeof got);
+    assert(g == n && memcmp(got, f, n) == 0);
+    assert(st.routed == 1);
+    close(sv[0]); close(sv[1]);
+    printf("ok router_attached_at_boundary_routes_the_first_frame\n");
+}
+
+/* A client that connects MID-frame must never see that frame's tail, even when
+ * the tail happens to begin with a reply-class byte. The frame after it routes. */
+static void test_router_attached_mid_frame_drops_only_the_partial(void)
+{
+    crc16_init();
+    int sv[2]; pair(sv);
+    static struct cmd_router rt; cmd_router_attach(&rt, 0);
+    struct cmd_stats st; memset(&st, 0, sizeof st);
+    const uint8_t tail[] = { 0x1D, 0x13, 0x00, 0x7E };   /* looks like a reply */
+    const uint8_t ts[]   = { 0x1D, 1, 2, 3, 4, 5, 6, 7, 8 };
+    uint8_t stream[128], f[64], got[64];
+    size_t n = enc(ts, sizeof ts, f, sizeof f), s = 0;
+    memcpy(stream, tail, sizeof tail); s += sizeof tail;
+    memcpy(stream + s, f, n); s += n;
+    assert(cmd_router_feed(&rt, stream, s, sv[0], &st) == 0);
+    size_t g = drain(sv[1], got, sizeof got);
+    assert(g == n && memcmp(got, f, n) == 0);
+    assert(st.routed == 1);
+    close(sv[0]); close(sv[1]);
+    printf("ok router_attached_mid_frame_drops_only_the_partial\n");
+}
+
+/* cmd_router_reset() stays the unknown-phase attach: a brand-new source that
+ * has delivered nothing may begin mid-frame. */
+static void test_router_reset_is_the_unknown_phase_attach(void)
+{
+    static struct cmd_router a, b;
+    memset(&a, 0xEE, sizeof a.state + sizeof a.len);
+    memset(&b, 0xEE, sizeof b.state + sizeof b.len);
+    cmd_router_reset(&a);
+    cmd_router_attach(&b, 0);
+    assert(a.state == CMD_RT_SKIP && a.len == 0);
+    assert(b.state == a.state && b.len == a.len);
+    cmd_router_attach(&b, 1);
+    assert(b.state == CMD_RT_START && b.len == 0);
+    printf("ok router_reset_is_the_unknown_phase_attach\n");
+}
+
+/* A protected NV item answers DIAG_BAD_SPC_MODE_F (0x42) or
+ * DIAG_BAD_SEC_MODE_F (0x47), not the request opcode. Dropping them turns
+ * "refused: locked" into a timeout the client cannot tell from a dead link. */
+static void test_router_routes_spc_and_security_rejects(void)
+{
+    crc16_init();
+    reset_cmd_rules();
+    assert(cmd_response_routable(0x42) == 1);
+    assert(cmd_response_routable(0x47) == 1);
+    assert(cmd_response_routable(0x43) == 0);            /* neighbours stay out */
+    assert(cmd_response_routable(0x46) == 0);
+
+    int sv[2]; pair(sv);
+    static struct cmd_router rt; cmd_router_attach(&rt, 1);
+    struct cmd_stats st; memset(&st, 0, sizeof st);
+    const uint8_t spc[] = { 0x42, 0x26, 0x55, 0x00 };    /* reject echoing NV_READ 85 */
+    const uint8_t sec[] = { 0x47, 0x26, 0x56, 0x00 };
+    const uint8_t logf[] = { 0x10, 0x00, 0x12, 0x00, 0x12, 0x00, 0xD9, 0xB2 };
+    uint8_t stream[256], want[256], got[256];
+    size_t s = 0, w = 0, k;
+    k = enc(spc, sizeof spc, stream + s, sizeof stream - s);
+    memcpy(want + w, stream + s, k); w += k; s += k;
+    s += enc(logf, sizeof logf, stream + s, sizeof stream - s);
+    k = enc(sec, sizeof sec, stream + s, sizeof stream - s);
+    memcpy(want + w, stream + s, k); w += k; s += k;
+    assert(cmd_router_feed(&rt, stream, s, sv[0], &st) == 0);
+    size_t g = drain(sv[1], got, sizeof got);
+    assert(g == w && memcmp(got, want, w) == 0);
+    assert(st.routed == 2);
+    close(sv[0]); close(sv[1]);
+
+    /* an opcode-level block still silences the reply, as for every other class */
+    assert(cmd_rules_parse("0x42", g_cmd_block, &g_n_cmd_block) == 0);
+    assert(cmd_response_routable(0x42) == 0);
+    assert(cmd_response_routable(0x47) == 1);
+    reset_cmd_rules();
+    printf("ok router_routes_spc_and_security_rejects\n");
+}
+
 int main(void)
 {
     test_policy_allows_efs2_std_and_alt();
@@ -686,6 +1092,20 @@ int main(void)
     test_cmd_allow_widens_the_policy();
     test_cmd_block_wins_over_default_and_extra();
     test_empty_rules_are_identical_to_default();
+    test_stream_phase_follows_the_last_byte();
+    test_recv_frame_records_the_stream_phase();
+    test_router_attached_at_boundary_routes_the_first_frame();
+    test_router_attached_mid_frame_drops_only_the_partial();
+    test_router_reset_is_the_unknown_phase_attach();
+    test_router_routes_spc_and_security_rejects();
+    test_policy_allows_readonly_mask_queries();
+    test_policy_refuses_every_mask_write_subcommand();
+    test_usbfs_gate_passes_the_readonly_queries();
+    test_router_routes_readonly_mask_query_replies();
+    test_reply_body_filter_is_exact();
+    test_cmd_block_closes_the_readonly_mask_queries();
+    test_cmd_allow_0x73_would_open_mask_writes();
+    test_describe_names_the_mask_suboperation();
     printf("all cmd-passthrough tests passed\n");
     return 0;
 }
